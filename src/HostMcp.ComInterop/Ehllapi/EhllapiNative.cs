@@ -37,6 +37,12 @@ public enum EhllapiFunction
 
     /// <summary>Set Cursor.</summary>
     SetCursor = 40,
+
+    /// <summary>Send File (IND$FILE workstation to host).</summary>
+    SendFile = 90,
+
+    /// <summary>Receive File (IND$FILE host to workstation).</summary>
+    ReceiveFile = 91,
 }
 
 /// <summary>

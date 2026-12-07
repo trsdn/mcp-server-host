@@ -138,15 +138,39 @@ public sealed class PcommTerminalSession : ITerminalSession
     public Task<FileTransferResult> TransferFileAsync(FileTransferRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        EnsureUsable();
         cancellationToken.ThrowIfCancellationRequested();
 
-        // PCOMM exposes autECLPS.SendFile / ReceiveFile. Wiring it up needs host-side IND$FILE
-        // configuration and per-site transfer options, so it is deliberately left unimplemented
-        // rather than half implemented. See docs/TOOLS.md.
+        if (request.Direction == FileTransferDirection.Send && !File.Exists(request.LocalPath))
+        {
+            return Task.FromResult(new FileTransferResult(false, 0, $"Local file not found: '{request.LocalPath}'."));
+        }
+
+        using var xfer = ComObject.TryCreate(PcommProgIds.FileTransfer);
+        if (xfer is null)
+        {
+            return Task.FromResult(new FileTransferResult(
+                false,
+                0,
+                $"COM ProgID '{PcommProgIds.FileTransfer}' is not registered."));
+        }
+
+        xfer.Call("SetConnectionByName", SessionName);
+        var options = request.Options ?? string.Empty;
+        if (request.Direction == FileTransferDirection.Send)
+        {
+            xfer.Call("SendFile", request.LocalPath, request.HostFile, options);
+        }
+        else
+        {
+            xfer.Call("ReceiveFile", request.LocalPath, request.HostFile, options);
+        }
+
+        var bytes = File.Exists(request.LocalPath) ? new FileInfo(request.LocalPath).Length : 0;
         return Task.FromResult(new FileTransferResult(
-            false,
-            0,
-            "IND$FILE transfer is not implemented yet. Planned via autECLPS.SendFile / autECLPS.ReceiveFile. See docs/TOOLS.md."));
+            true,
+            bytes,
+            $"PCOMM {request.Direction} transfer completed for '{request.HostFile}'."));
     }
 
     /// <inheritdoc />

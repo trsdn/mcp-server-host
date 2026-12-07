@@ -16,8 +16,9 @@ public class ProviderTests
     {
         var providers = TerminalProviderFactory.CreateDefault();
 
-        Assert.Equal(["pcomm", "ehllapi"], providers.Select(p => p.Name));
+        Assert.Equal(["pcomm", "ehllapi", "ws3270"], providers.Select(p => p.Name));
         Assert.True(providers[0].Priority < providers[1].Priority);
+        Assert.True(providers[1].Priority < providers[2].Priority);
     }
 
     [Fact]

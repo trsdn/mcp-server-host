@@ -29,4 +29,7 @@ public static class PcommProgIds
 
     /// <summary>Emulator window metrics (position, size, visibility).</summary>
     public const string WindowMetrics = "PCOMM.autECLWinMetrics";
+
+    /// <summary>IND$FILE file transfer automation object.</summary>
+    public const string FileTransfer = "PCOMM.autECLXfer";
 }

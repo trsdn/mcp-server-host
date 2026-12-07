@@ -237,11 +237,38 @@ public sealed class FakeTerminalSession : ITerminalSession
     public Task<FileTransferResult> TransferFileAsync(FileTransferRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
+        EnsureConnected();
         cancellationToken.ThrowIfCancellationRequested();
+
+        if (request.Direction == FileTransferDirection.Send)
+        {
+            if (!File.Exists(request.LocalPath))
+            {
+                return Task.FromResult(new FileTransferResult(
+                    false,
+                    0,
+                    $"Local file not found: '{request.LocalPath}'."));
+            }
+
+            var length = new FileInfo(request.LocalPath).Length;
+            return Task.FromResult(new FileTransferResult(
+                true,
+                length,
+                $"Fake IND$FILE send completed for '{request.HostFile}'."));
+        }
+
+        var directory = Path.GetDirectoryName(request.LocalPath);
+        if (!string.IsNullOrEmpty(directory) && !Directory.Exists(directory))
+        {
+            Directory.CreateDirectory(directory);
+        }
+
+        var payload = $"Fake IND$FILE content for {request.HostFile}\n";
+        File.WriteAllText(request.LocalPath, payload);
         return Task.FromResult(new FileTransferResult(
-            false,
-            0,
-            "IND$FILE transfer is not implemented by the fake provider."));
+            true,
+            new FileInfo(request.LocalPath).Length,
+            $"Fake IND$FILE receive completed for '{request.HostFile}'."));
     }
 
     /// <inheritdoc />

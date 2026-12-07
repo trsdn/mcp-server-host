@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Globalization;
+using System.Reflection;
 using System.Text.Json;
 using HostMcp.ComInterop;
 using HostMcp.Core.Services;
@@ -22,17 +23,58 @@ public static class Program
         app.Configure(config =>
         {
             config.SetApplicationName("hostmcp");
+            config.SetApplicationVersion(GetVersion());
             config.AddCommand<ProvidersCommand>("providers")
                 .WithDescription("Probes the terminal providers and reports which one auto-detection would pick.");
             config.AddCommand<SessionsCommand>("sessions")
+                .WithAlias("list-sessions")
                 .WithDescription("Lists the terminal sessions the detected emulator exposes.");
+            config.AddCommand<ConnectCommand>("connect")
+                .WithAlias("connect-session")
+                .WithDescription("Connects to a terminal session by short name.");
+            config.AddCommand<DisconnectCommand>("disconnect")
+                .WithAlias("disconnect-session")
+                .WithDescription("Releases a connected terminal session without logging off the host.");
             config.AddCommand<ScreenCommand>("screen")
+                .WithAlias("get-screen")
                 .WithDescription("Reads and prints the current screen of a session.");
+            config.AddCommand<ReadFieldCommand>("read-field")
+                .WithDescription("Reads one field by 0-based index or 1-based row/column.");
+            config.AddCommand<WriteFieldCommand>("write-field")
+                .WithDescription("Writes text into one unprotected field.");
+            config.AddCommand<GetTextCommand>("get-text")
+                .WithDescription("Reads a fixed number of characters from a 1-based row/column coordinate.");
+            config.AddCommand<SetTextCommand>("set-text")
+                .WithDescription("Writes text at a 1-based row/column coordinate.");
             config.AddCommand<SendCommand>("send")
+                .WithAlias("send-keys")
                 .WithDescription("Sends a keystroke sequence and prints the resulting screen.");
+            config.AddCommand<WaitReadyCommand>("wait-ready")
+                .WithAlias("wait-for-ready")
+                .WithDescription("Waits until the OIA keyboard lock clears.");
+            config.AddCommand<WaitTextCommand>("wait-text")
+                .WithAlias("wait-for-text")
+                .WithDescription("Waits until a text appears on the screen.");
+            config.AddCommand<SearchTextCommand>("search-text")
+                .WithDescription("Searches the current screen for text without waiting.");
+            config.AddCommand<GetCursorCommand>("get-cursor")
+                .WithDescription("Returns the 1-based cursor position of the session.");
+            config.AddCommand<SetCursorCommand>("set-cursor")
+                .WithDescription("Moves the cursor to a 1-based row/column coordinate.");
+            config.AddCommand<TransferFileCommand>("transfer-file")
+                .WithDescription("Transfers a file between workstation and host via IND$FILE.");
+            config.AddCommand<BatchCommand>("batch")
+                .WithDescription("Executes several host terminal steps sequentially from JSON.");
         });
 
         return app.Run(args);
+    }
+
+    private static string GetVersion()
+    {
+        var assembly = typeof(Program).Assembly;
+        var informational = assembly.GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
+        return informational?.Split('+')[0] ?? assembly.GetName().Version?.ToString(3) ?? "0.1.0";
     }
 }
 
@@ -104,16 +146,31 @@ public sealed class ProvidersCommand : AsyncCommand<HostSettings>
         var (_, manager) = CommandSupport.Create(settings);
         using (manager)
         {
+            var items = new List<object>();
             var table = new Table().AddColumn("Provider").AddColumn("Priority").AddColumn("Available").AddColumn("Detail");
 
             foreach (var provider in manager.Providers)
             {
                 var availability = await provider.IsAvailableAsync(cancellationToken).ConfigureAwait(false);
+                items.Add(new
+                {
+                    name = provider.Name,
+                    priority = provider.Priority,
+                    available = availability.IsAvailable,
+                    detail = availability.Reason ?? provider.Description
+                });
+
                 table.AddRow(
                     provider.Name,
                     provider.Priority.ToString(CultureInfo.InvariantCulture),
                     availability.IsAvailable ? "yes" : "no",
                     Markup.Escape(availability.Reason ?? provider.Description));
+            }
+
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(new { success = true, providers = items });
+                return 0;
             }
 
             AnsiConsole.Write(table);
@@ -215,6 +272,11 @@ public sealed class SendCommand : AsyncCommand<SendCommand.Settings>
         [CommandOption("-t|--timeout <SECONDS>")]
         [Description("Readiness timeout in seconds.")]
         public int? TimeoutSeconds { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether to skip waiting for host readiness.</summary>
+        [CommandOption("--no-wait")]
+        [Description("Do not wait for the OIA keyboard lock to clear before returning.")]
+        public bool NoWait { get; set; }
     }
 
     /// <inheritdoc />
@@ -226,10 +288,573 @@ public sealed class SendCommand : AsyncCommand<SendCommand.Settings>
         using (manager)
         {
             var result = await service
-                .SendKeysAsync(settings.Session, settings.Keys, waitForReady: true, settings.TimeoutSeconds, cancellationToken)
+                .SendKeysAsync(settings.Session, settings.Keys, waitForReady: !settings.NoWait, settings.TimeoutSeconds, cancellationToken)
                 .ConfigureAwait(false);
 
             return ScreenCommand.Render(result, settings.Json);
+        }
+    }
+}
+
+/// <summary>Connects to a terminal session.</summary>
+public sealed class ConnectCommand : AsyncCommand<SessionSettings>
+{
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, SessionSettings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.ConnectSessionAsync(settings.Session, settings.Provider, cancellationToken).ConfigureAwait(false);
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(result);
+                return result.Success ? 0 : 1;
+            }
+
+            if (!result.Success)
+            {
+                return CommandSupport.Fail(result.ErrorMessage);
+            }
+
+            AnsiConsole.MarkupLineInterpolated($"Connected to session [green]{result.Session}[/] via [cyan]{result.Provider}[/] ({result.Rows}x{result.Columns}).");
+            return 0;
+        }
+    }
+}
+
+/// <summary>Disconnects from a terminal session.</summary>
+public sealed class DisconnectCommand : AsyncCommand<SessionSettings>
+{
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, SessionSettings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.DisconnectSessionAsync(settings.Session, cancellationToken).ConfigureAwait(false);
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(result);
+                return result.Success ? 0 : 1;
+            }
+
+            if (!result.Success)
+            {
+                return CommandSupport.Fail(result.ErrorMessage);
+            }
+
+            AnsiConsole.MarkupLineInterpolated($"Disconnected session [green]{settings.Session}[/].");
+            return 0;
+        }
+    }
+}
+
+/// <summary>Reads a single field.</summary>
+public sealed class ReadFieldCommand : AsyncCommand<ReadFieldCommand.Settings>
+{
+    /// <summary>Settings for read-field.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the zero-based field index.</summary>
+        [CommandOption("-i|--field-index <INDEX>")]
+        [Description("Zero-based field index from get-screen.")]
+        public int? FieldIndex { get; set; }
+
+        /// <summary>Gets or sets the 1-based row.</summary>
+        [CommandOption("-r|--row <ROW>")]
+        [Description("1-based row inside the target field.")]
+        public int? Row { get; set; }
+
+        /// <summary>Gets or sets the 1-based column.</summary>
+        [CommandOption("-c|--column <COLUMN>")]
+        [Description("1-based column inside the target field.")]
+        public int? Column { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .ReadFieldAsync(settings.Session, settings.FieldIndex, settings.Row, settings.Column, cancellationToken)
+                .ConfigureAwait(false);
+            return RenderField(result, settings.Json);
+        }
+    }
+
+    internal static int RenderField(FieldResult result, bool json)
+    {
+        if (json)
+        {
+            CommandSupport.WriteJson(result);
+            return result.Success ? 0 : 1;
+        }
+
+        if (!result.Success || result.Field is null)
+        {
+            return CommandSupport.Fail(result.ErrorMessage);
+        }
+
+        var f = result.Field;
+        AnsiConsole.MarkupLineInterpolated(
+            $"field #{f.Index} ({f.Row},{f.Column} len {f.Length} prot={f.Protected} num={f.Numeric} hid={f.Hidden}): {f.Text}");
+        return 0;
+    }
+}
+
+/// <summary>Writes text into a field.</summary>
+public sealed class WriteFieldCommand : AsyncCommand<WriteFieldCommand.Settings>
+{
+    /// <summary>Settings for write-field.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the text to write.</summary>
+        [CommandArgument(1, "<TEXT>")]
+        [Description("Text to write into the field.")]
+        public string Text { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the zero-based field index.</summary>
+        [CommandOption("-i|--field-index <INDEX>")]
+        [Description("Zero-based field index from get-screen.")]
+        public int? FieldIndex { get; set; }
+
+        /// <summary>Gets or sets the 1-based row.</summary>
+        [CommandOption("-r|--row <ROW>")]
+        [Description("1-based row inside the target field.")]
+        public int? Row { get; set; }
+
+        /// <summary>Gets or sets the 1-based column.</summary>
+        [CommandOption("-c|--column <COLUMN>")]
+        [Description("1-based column inside the target field.")]
+        public int? Column { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .WriteFieldAsync(settings.Session, settings.Text, settings.FieldIndex, settings.Row, settings.Column, cancellationToken)
+                .ConfigureAwait(false);
+            return ReadFieldCommand.RenderField(result, settings.Json);
+        }
+    }
+}
+
+/// <summary>Reads text at a coordinate.</summary>
+public sealed class GetTextCommand : AsyncCommand<GetTextCommand.Settings>
+{
+    /// <summary>Settings for get-text.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the 1-based row.</summary>
+        [CommandOption("-r|--row <ROW>")]
+        [Description("1-based row.")]
+        public int Row { get; set; } = 1;
+
+        /// <summary>Gets or sets the 1-based column.</summary>
+        [CommandOption("-c|--column <COLUMN>")]
+        [Description("1-based column.")]
+        public int Column { get; set; } = 1;
+
+        /// <summary>Gets or sets the length to read.</summary>
+        [CommandOption("-l|--length <LENGTH>")]
+        [Description("Number of characters to read.")]
+        public int Length { get; set; } = 80;
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .GetTextAsync(settings.Session, settings.Row, settings.Column, settings.Length, cancellationToken)
+                .ConfigureAwait(false);
+            return RenderText(result, settings.Json);
+        }
+    }
+
+    internal static int RenderText(TextResult result, bool json)
+    {
+        if (json)
+        {
+            CommandSupport.WriteJson(result);
+            return result.Success ? 0 : 1;
+        }
+
+        if (!result.Success)
+        {
+            return CommandSupport.Fail(result.ErrorMessage);
+        }
+
+        Console.WriteLine(result.Text);
+        return 0;
+    }
+}
+
+/// <summary>Writes text at a coordinate.</summary>
+public sealed class SetTextCommand : AsyncCommand<SetTextCommand.Settings>
+{
+    /// <summary>Settings for set-text.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the text to write.</summary>
+        [CommandArgument(1, "<TEXT>")]
+        [Description("Text to write.")]
+        public string Text { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the 1-based row.</summary>
+        [CommandOption("-r|--row <ROW>")]
+        [Description("1-based row.")]
+        public int Row { get; set; } = 1;
+
+        /// <summary>Gets or sets the 1-based column.</summary>
+        [CommandOption("-c|--column <COLUMN>")]
+        [Description("1-based column.")]
+        public int Column { get; set; } = 1;
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .SetTextAsync(settings.Session, settings.Row, settings.Column, settings.Text, cancellationToken)
+                .ConfigureAwait(false);
+            return GetTextCommand.RenderText(result, settings.Json);
+        }
+    }
+}
+
+/// <summary>Waits until the keyboard unlocks.</summary>
+public sealed class WaitReadyCommand : AsyncCommand<WaitReadyCommand.Settings>
+{
+    /// <summary>Settings for wait-ready.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the timeout in seconds.</summary>
+        [CommandOption("-t|--timeout <SECONDS>")]
+        [Description("Timeout in seconds.")]
+        public int? TimeoutSeconds { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.WaitForReadyAsync(settings.Session, settings.TimeoutSeconds, cancellationToken).ConfigureAwait(false);
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(result);
+                return result.Success ? 0 : 1;
+            }
+
+            if (!result.Success)
+            {
+                return CommandSupport.Fail(result.ErrorMessage);
+            }
+
+            AnsiConsole.MarkupLineInterpolated($"Session [green]{result.Session}[/] ready after {result.ElapsedMilliseconds} ms.");
+            return 0;
+        }
+    }
+}
+
+/// <summary>Waits until a text appears on the screen.</summary>
+public sealed class WaitTextCommand : AsyncCommand<WaitTextCommand.Settings>
+{
+    /// <summary>Settings for wait-text.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the text to wait for.</summary>
+        [CommandArgument(1, "<TEXT>")]
+        [Description("Text to wait for.")]
+        public string Text { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the optional 1-based row.</summary>
+        [CommandOption("-r|--row <ROW>")]
+        [Description("Optional 1-based row.")]
+        public int? Row { get; set; }
+
+        /// <summary>Gets or sets the optional 1-based column.</summary>
+        [CommandOption("-c|--column <COLUMN>")]
+        [Description("Optional 1-based column.")]
+        public int? Column { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether to compare case-insensitively.</summary>
+        [CommandOption("-i|--ignore-case")]
+        [Description("Compare case-insensitively.")]
+        public bool IgnoreCase { get; set; }
+
+        /// <summary>Gets or sets the timeout in seconds.</summary>
+        [CommandOption("-t|--timeout <SECONDS>")]
+        [Description("Timeout in seconds.")]
+        public int? TimeoutSeconds { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .WaitForTextAsync(settings.Session, settings.Text, settings.Row, settings.Column, settings.IgnoreCase, settings.TimeoutSeconds, cancellationToken)
+                .ConfigureAwait(false);
+            return ScreenCommand.Render(result, settings.Json);
+        }
+    }
+}
+
+/// <summary>Searches the presentation space for text.</summary>
+public sealed class SearchTextCommand : AsyncCommand<SearchTextCommand.Settings>
+{
+    /// <summary>Settings for search-text.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the text to search for.</summary>
+        [CommandArgument(1, "<TEXT>")]
+        [Description("Text to search for.")]
+        public string Text { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets a value indicating whether to compare case-insensitively.</summary>
+        [CommandOption("-i|--ignore-case")]
+        [Description("Compare case-insensitively.")]
+        public bool IgnoreCase { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .SearchTextAsync(settings.Session, settings.Text, settings.IgnoreCase, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(result);
+                return result.Success ? 0 : 1;
+            }
+
+            if (!result.Success)
+            {
+                return CommandSupport.Fail(result.ErrorMessage);
+            }
+
+            Console.WriteLine(result.Found ? $"Found at ({result.Row},{result.Column})." : "Not found.");
+            return 0;
+        }
+    }
+}
+
+/// <summary>Reads the cursor position.</summary>
+public sealed class GetCursorCommand : AsyncCommand<SessionSettings>
+{
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, SessionSettings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.GetCursorAsync(settings.Session, cancellationToken).ConfigureAwait(false);
+            return RenderCursor(result, settings.Json);
+        }
+    }
+
+    internal static int RenderCursor(CursorResult result, bool json)
+    {
+        if (json)
+        {
+            CommandSupport.WriteJson(result);
+            return result.Success ? 0 : 1;
+        }
+
+        if (!result.Success)
+        {
+            return CommandSupport.Fail(result.ErrorMessage);
+        }
+
+        Console.WriteLine($"{result.Row},{result.Column}");
+        return 0;
+    }
+}
+
+/// <summary>Moves the cursor.</summary>
+public sealed class SetCursorCommand : AsyncCommand<SetCursorCommand.Settings>
+{
+    /// <summary>Settings for set-cursor.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the 1-based row.</summary>
+        [CommandOption("-r|--row <ROW>")]
+        [Description("1-based row.")]
+        public int Row { get; set; } = 1;
+
+        /// <summary>Gets or sets the 1-based column.</summary>
+        [CommandOption("-c|--column <COLUMN>")]
+        [Description("1-based column.")]
+        public int Column { get; set; } = 1;
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.SetCursorAsync(settings.Session, settings.Row, settings.Column, cancellationToken).ConfigureAwait(false);
+            return GetCursorCommand.RenderCursor(result, settings.Json);
+        }
+    }
+}
+
+/// <summary>Transfers a file via IND$FILE.</summary>
+public sealed class TransferFileCommand : AsyncCommand<TransferFileCommand.Settings>
+{
+    /// <summary>Settings for transfer-file.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the transfer direction.</summary>
+        [CommandOption("-d|--direction <DIRECTION>")]
+        [Description("Transfer direction: 'send' or 'receive'.")]
+        public string Direction { get; set; } = "send";
+
+        /// <summary>Gets or sets the workstation path.</summary>
+        [CommandOption("-l|--local-path <PATH>")]
+        [Description("Absolute workstation file path.")]
+        public string LocalPath { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the host dataset name.</summary>
+        [CommandOption("--host-file <DATASET>")]
+        [Description("Host dataset or member name.")]
+        public string HostFile { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets emulator transfer options.</summary>
+        [CommandOption("-o|--options <OPTIONS>")]
+        [Description("Emulator-specific transfer options.")]
+        public string? Options { get; set; }
+
+        /// <summary>Gets or sets the timeout in seconds.</summary>
+        [CommandOption("-t|--timeout <SECONDS>")]
+        [Description("Transfer timeout in seconds.")]
+        public int? TimeoutSeconds { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .TransferFileAsync(settings.Session, settings.Direction, settings.LocalPath, settings.HostFile, settings.Options, settings.TimeoutSeconds, cancellationToken)
+                .ConfigureAwait(false);
+
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(result);
+                return result.Success ? 0 : 1;
+            }
+
+            if (!result.Success)
+            {
+                return CommandSupport.Fail(result.ErrorMessage);
+            }
+
+            Console.WriteLine(result.Message ?? $"Transferred {result.BytesTransferred} bytes.");
+            return 0;
+        }
+    }
+}
+
+/// <summary>Executes several steps sequentially from JSON.</summary>
+public sealed class BatchCommand : AsyncCommand<BatchCommand.Settings>
+{
+    /// <summary>Settings for batch.</summary>
+    public sealed class Settings : HostSettings
+    {
+        /// <summary>Gets or sets inline JSON steps.</summary>
+        [CommandArgument(0, "[STEPS_JSON]")]
+        [Description("JSON array of step objects, or omit to read from --input / stdin.")]
+        public string? StepsJson { get; set; }
+
+        /// <summary>Gets or sets the JSON input file.</summary>
+        [CommandOption("-i|--input <FILE>")]
+        [Description("Path to a JSON file containing the step array.")]
+        public string? InputFile { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether execution continues after errors.</summary>
+        [CommandOption("--continue-on-error")]
+        [Description("Continue executing remaining steps when a step fails.")]
+        public bool ContinueOnError { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+
+        string steps;
+        if (!string.IsNullOrWhiteSpace(settings.StepsJson))
+        {
+            steps = settings.StepsJson;
+        }
+        else if (!string.IsNullOrWhiteSpace(settings.InputFile))
+        {
+            steps = await File.ReadAllTextAsync(Path.GetFullPath(settings.InputFile), cancellationToken).ConfigureAwait(false);
+        }
+        else
+        {
+            steps = await Console.In.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+        }
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .BatchAsync(steps, stopOnError: !settings.ContinueOnError, cancellationToken)
+                .ConfigureAwait(false);
+
+            CommandSupport.WriteJson(result);
+            return result.Success ? 0 : 1;
         }
     }
 }

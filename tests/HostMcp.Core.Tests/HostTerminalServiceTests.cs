@@ -316,10 +316,10 @@ public class HostTerminalServiceTests
             await Assert.ThrowsAsync<ArgumentException>(
                 () => service.TransferFileAsync("A", "sideways", "C:\\tmp\\a.txt", "USER.DATA"));
 
-            var result = await service.TransferFileAsync("A", "send", "C:\\tmp\\a.txt", "USER.DATA");
+            var result = await service.TransferFileAsync("A", "send", "C:\\tmp\\nonexistent-hostmcp-test-file.txt", "USER.DATA");
 
             Assert.False(result.Success);
-            Assert.Contains("not implemented", result.ErrorMessage ?? result.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("not found", result.ErrorMessage ?? result.Message ?? string.Empty, StringComparison.OrdinalIgnoreCase);
         }
     }
 

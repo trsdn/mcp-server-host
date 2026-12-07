@@ -189,14 +189,42 @@ public sealed class EhllapiTerminalSession : ITerminalSession
     public Task<FileTransferResult> TransferFileAsync(FileTransferRequest request, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(request);
-        cancellationToken.ThrowIfCancellationRequested();
 
-        // EHLLAPI file transfer uses functions 90/91 (Send File / Receive File), which need
-        // site specific IND$FILE options. Deliberately unimplemented. See docs/TOOLS.md.
-        return Task.FromResult(new FileTransferResult(
-            false,
-            0,
-            "IND$FILE transfer is not implemented yet. Planned via EHLLAPI Send File (90) / Receive File (91). See docs/TOOLS.md."));
+        return RunAsync(
+            () =>
+            {
+                if (request.Direction == FileTransferDirection.Send && !File.Exists(request.LocalPath))
+                {
+                    return new FileTransferResult(false, 0, $"Local file not found: '{request.LocalPath}'.");
+                }
+
+                var command = string.IsNullOrWhiteSpace(request.Options)
+                    ? $"{request.LocalPath} {request.HostFile}"
+                    : $"{request.LocalPath} {request.HostFile} {request.Options}";
+
+                var data = EhllapiNative.ToBuffer(command);
+                var length = data.Length;
+                var rc = 0;
+
+                var fn = request.Direction == FileTransferDirection.Send
+                    ? EhllapiFunction.SendFile
+                    : EhllapiFunction.ReceiveFile;
+
+                EhllapiNative.Invoke(fn, data, ref length, ref rc);
+
+                // rc 0 or 3 (transfer complete) indicates success in IBM EHLLAPI 90/91.
+                if (rc is not (0 or 3))
+                {
+                    return new FileTransferResult(
+                        false,
+                        0,
+                        string.Create(CultureInfo.InvariantCulture, $"EHLLAPI {fn} failed with return code {rc}."));
+                }
+
+                var bytes = File.Exists(request.LocalPath) ? new FileInfo(request.LocalPath).Length : 0;
+                return new FileTransferResult(true, bytes, $"EHLLAPI {fn} completed (rc {rc}).");
+            },
+            cancellationToken);
     }
 
     /// <inheritdoc />

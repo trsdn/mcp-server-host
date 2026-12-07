@@ -1,5 +1,6 @@
 using HostMcp.ComInterop.Ehllapi;
 using HostMcp.ComInterop.Pcomm;
+using HostMcp.ComInterop.S3270;
 using HostMcp.Core.Providers;
 using HostMcp.Core.Terminal;
 
@@ -35,6 +36,7 @@ public static class TerminalProviderFactory
         {
             new PcommTerminalProvider(),
             new EhllapiTerminalProvider(rows, columns),
+            new S3270TerminalProvider(),
         };
 
         if (includeFake)
