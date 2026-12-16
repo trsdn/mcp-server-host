@@ -237,3 +237,71 @@ public sealed record BatchResult(
     int StepsExecuted,
     bool Success = true,
     string? ErrorMessage = null) : ToolResult(Success, ErrorMessage);
+
+/// <summary>One caller-authored step in a multi-screen run plan.</summary>
+internal sealed record HostRunStep(string Text, string? ValueSlot, string? Keys);
+
+/// <summary>Outcome of one attempted or skipped step in a run plan.</summary>
+/// <param name="Step">One-based step number.</param>
+/// <param name="Text">Caller-authored step description; never includes the resolved slot value.</param>
+/// <param name="Outcome">executed, abstained, failed, or not_run.</param>
+/// <param name="Action">Action selected or executed, when available.</param>
+/// <param name="FieldIndex">Zero-based field index selected for a field action.</param>
+/// <param name="Model">Decision model used for the step.</param>
+/// <param name="DecisionMs">Decision time for this step's plan call; reported on the first field step per call.</param>
+/// <param name="InputTokens">Input token count; reported on the first field step per call.</param>
+/// <param name="OutputTokens">Output token count; reported on the first field step per call.</param>
+/// <param name="ExecutionMs">Time spent executing this step locally.</param>
+/// <param name="ErrorMessage">Failure reason, when applicable.</param>
+public sealed record HostRunStepResult(
+    int Step,
+    string Text,
+    string Outcome,
+    string? Action,
+    int? FieldIndex,
+    string? Model,
+    long DecisionMs,
+    int InputTokens,
+    int OutputTokens,
+    long ExecutionMs,
+    string? ErrorMessage = null);
+
+/// <summary>Value-free summary of the final presentation space.</summary>
+/// <param name="Rows">Screen rows.</param>
+/// <param name="Columns">Screen columns.</param>
+/// <param name="CursorRow">Final cursor row.</param>
+/// <param name="CursorColumn">Final cursor column.</param>
+/// <param name="InputInhibited">Whether the keyboard is locked.</param>
+/// <param name="Fields">Field positions and attributes, with no field contents.</param>
+public sealed record HostRunScreenSummary(
+    int Rows,
+    int Columns,
+    int CursorRow,
+    int CursorColumn,
+    bool InputInhibited,
+    IReadOnlyList<HostRunFieldSummary> Fields);
+
+/// <summary>Field metadata included in a run's value-free final screen summary.</summary>
+public sealed record HostRunFieldSummary(
+    int Index,
+    int Row,
+    int Column,
+    int Length,
+    bool Protected,
+    bool Hidden,
+    bool Numeric);
+
+/// <summary>Result of a multi-screen plan execution.</summary>
+/// <param name="Success">True only when every requested step executed.</param>
+/// <param name="Steps">Per-step outcomes in input order.</param>
+/// <param name="FinalScreen">Final screen structure without field values or screen text.</param>
+/// <param name="DecisionMs">Sum of decision-call durations.</param>
+/// <param name="InputTokens">Sum of reported decision input tokens.</param>
+/// <param name="OutputTokens">Sum of reported decision output tokens.</param>
+public sealed record HostRunResult(
+    bool Success,
+    IReadOnlyList<HostRunStepResult> Steps,
+    HostRunScreenSummary FinalScreen,
+    long DecisionMs,
+    int InputTokens,
+    int OutputTokens);

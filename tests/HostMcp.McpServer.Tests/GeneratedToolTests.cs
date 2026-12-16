@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Reflection;
+using System.Text.Json;
 using HostMcp.ComInterop;
 using HostMcp.Core.Services;
 using ModelContextProtocol.Server;
@@ -32,6 +33,8 @@ public class GeneratedToolTests
         "set_cursor",
         "transfer_file",
         "batch",
+        "host_choose",
+        "host_run",
     ];
 
     private static IReadOnlyList<MethodInfo> ToolMethods()
@@ -101,6 +104,59 @@ public class GeneratedToolTests
                     $"{method.Name}.{parameter.Name} has no [Description].");
             }
         }
+    }
+
+    [Fact]
+    public void HostChoose_AcceptsOptionalStringArrayPlanSteps()
+    {
+        var hostChoose = Assert.Single(ToolMethods(), method =>
+            method.GetCustomAttribute<McpServerToolAttribute>()!.Name == "host_choose");
+        var steps = Assert.Single(hostChoose.GetParameters(), parameter => parameter.Name == "steps");
+
+        Assert.Equal(typeof(string[]), steps.ParameterType);
+        Assert.True(steps.IsOptional);
+    }
+
+    [Fact]
+    public void HostChoose_ExposesAutoLabelsAsOptionalOptIn()
+    {
+        var hostChoose = Assert.Single(ToolMethods(), method =>
+            method.GetCustomAttribute<McpServerToolAttribute>()!.Name == "host_choose");
+        var autoLabels = Assert.Single(hostChoose.GetParameters(), parameter => parameter.Name == "autoLabels");
+
+        Assert.Equal(typeof(bool), autoLabels.ParameterType);
+        Assert.True(autoLabels.IsOptional);
+    }
+
+    [Fact]
+    public void HostRun_ExposesPlanAndValueSlotsAsJsonStrings()
+    {
+        var hostRun = Assert.Single(ToolMethods(), method =>
+            method.GetCustomAttribute<McpServerToolAttribute>()!.Name == "host_run");
+
+        Assert.Equal(typeof(string), Assert.Single(hostRun.GetParameters(), parameter => parameter.Name == "steps").ParameterType);
+        Assert.Equal(typeof(string), Assert.Single(hostRun.GetParameters(), parameter => parameter.Name == "values").ParameterType);
+        Assert.True(Assert.Single(hostRun.GetParameters(), parameter => parameter.Name == "autoLabels").IsOptional);
+    }
+
+    [Fact]
+    public void NativeCliRouter_EncodesServiceArgumentsAndRejectsLocalOnlyOrOptedOutCommands()
+    {
+        Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(
+            ["get-cursor", "A", "--provider", "fake", "--json"],
+            out var route));
+        Assert.NotNull(route);
+        Assert.Equal("GetCursorAsync", route!.Method);
+        Assert.Equal("fake", route.ProviderOverride);
+        using (var arguments = JsonDocument.Parse(route.ArgumentsJson))
+        {
+            Assert.Equal("A", arguments.RootElement[0].GetString());
+        }
+
+        Assert.False(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(["decision", "status"], out _));
+        Assert.False(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(
+            ["get-cursor", "A", "--no-persistent"],
+            out _));
     }
 
     [Fact]

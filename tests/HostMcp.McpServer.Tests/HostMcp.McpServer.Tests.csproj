@@ -13,6 +13,8 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\HostMcp.Core\HostMcp.Core.csproj" />
     <ProjectReference Include="..\..\src\HostMcp.ComInterop\HostMcp.ComInterop.csproj" />
+    <ProjectReference Include="..\..\src\HostMcp.CLI\HostMcp.CLI.csproj" />
+    <ProjectReference Include="..\..\src\HostMcp.CLI.Native\HostMcp.CLI.Native.csproj" />
     <ProjectReference Include="..\..\src\HostMcp.McpServer\HostMcp.McpServer.csproj" />
   </ItemGroup>
 

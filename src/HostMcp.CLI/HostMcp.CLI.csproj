@@ -2,6 +2,7 @@
 
   <PropertyGroup>
     <OutputType>Exe</OutputType>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <TargetFramework>net9.0-windows</TargetFramework>
     <RootNamespace>HostMcp.CLI</RootNamespace>
     <AssemblyName>hostmcp</AssemblyName>

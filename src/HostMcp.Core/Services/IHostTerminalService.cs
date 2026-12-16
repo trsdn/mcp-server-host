@@ -220,4 +220,44 @@ public interface IHostTerminalService
         [Description("JSON array of step objects, each with a 'tool' property plus that tool's arguments.")] string steps,
         [Description("Stop at the first failing step. Default true.")] bool stopOnError = true,
         CancellationToken cancellationToken = default);
+
+    /// <summary>Proposes a field and supported host command for a goal without executing it.</summary>
+    /// <param name="session">Emulator short name.</param>
+    /// <param name="goal">The user's goal.</param>
+    /// <param name="targetLabelsJson">Optional JSON object mapping visible field indexes to safe labels.</param>
+    /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
+    /// <param name="steps">Optional plan of field descriptions to resolve in one decision call.</param>
+    /// <param name="autoLabels">Derive labels locally from protected screen text.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>A target and action proposal, or a plan proposal or abstention.</returns>
+    [Description("Proposes a visible terminal field and a supported host command for a goal. This tool is advisory only: it never sends field values, screen text, or passwords to the decision model, and it never executes the proposed command. Optional targetLabelsJson maps field indexes to non-sensitive labels only. Optional autoLabels derives labels from protected screen text locally; when enabled, those labels are sent to the model. Optional steps is a 1-10 item plan of field descriptions (1-200 characters each) resolved in one decision call against the current screen; steps describe fields, never values the agent intends to type. Results reflect the screen before the plan runs. After an Enter/AID key changes the screen, call choose again.")]
+    Task<object> HostChooseAsync(
+        [Description("Emulator short session name, for example 'A'.")] string session,
+        [Description("The goal to make a field/action proposal for. Do not include credentials or other secrets.")] string goal,
+        [Description("Optional JSON object mapping visible field indexes (as strings) to non-sensitive labels, for example {\"1\":\"search field\"}.")] string? targetLabelsJson = null,
+        [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
+        [Description("Optional string array of 1-10 steps, each 1-200 characters. Describe which field each step refers to; never include field values to type. All results use the current screen snapshot.")] string[]? steps = null,
+        CancellationToken cancellationToken = default,
+        [Description("Derive labels locally from protected screen text immediately left of each unprotected field, falling back to the row above. These labels are sent to the configured decision model. Default false.")] bool autoLabels = false);
+
+    /// <summary>Executes a caller-authored multi-screen plan with field values kept out of decision requests.</summary>
+    /// <param name="session">Emulator short name.</param>
+    /// <param name="goal">The user's goal.</param>
+    /// <param name="steps">JSON array of field-description/value-slot or key-press steps.</param>
+    /// <param name="values">JSON object mapping slot names to actual text values.</param>
+    /// <param name="targetLabelsJson">Optional JSON object mapping visible field indexes to safe labels.</param>
+    /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
+    /// <param name="autoLabels">Derive safe labels locally from protected screen text.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>Per-step outcomes and a value-free final screen summary.</returns>
+    [Description("Executes a user-authored host plan, stopping at the first abstained or failed step. steps is a JSON array of objects: field steps use {\"text\":\"describe the field\",\"value\":\"slotName\"}; key steps use {\"text\":\"describe the key press\",\"keys\":\"[enter]\"}. values is a JSON object mapping slot names to actual text; actual values are used only for local write_field calls and are never sent to the decision model. Field steps for one screen are resolved in one decision call; after an AID key, the remaining field steps are resolved against the new screen. Do not include secrets in goal, step text, or target labels. The final screen summary excludes field values.")]
+    Task<HostRunResult> HostRunAsync(
+        [Description("Emulator short session name, for example 'A'.")] string session,
+        [Description("The user's goal. Do not include credentials or other secrets.")] string goal,
+        [Description("JSON array of 1-10 step objects. Field step: {\"text\":\"describe the field\",\"value\":\"slotName\"}. Key step: {\"text\":\"describe the key press\",\"keys\":\"[enter]\"}. Step text is sent to the model; actual values belong only in the values object.")] string steps,
+        [Description("JSON object mapping slot names to actual text values. Values are used locally and are never sent to the model.")] string values,
+        [Description("Optional JSON object mapping visible field indexes (as strings) to non-sensitive labels.")] string? targetLabelsJson = null,
+        [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
+        [Description("Derive labels locally from protected screen text. When enabled, those labels are sent to the model. Default false.")] bool autoLabels = false,
+        CancellationToken cancellationToken = default);
 }
