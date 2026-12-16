@@ -171,6 +171,21 @@ public sealed class ProcessBoundaryTests
     }
 
     [Fact]
+    public async Task Daemon_DropsClientThatDisconnectsBeforeAccept()
+    {
+        var name = $"hostmcp-test-{Guid.NewGuid():N}";
+        await using var server = new NamedPipeServerStream(name, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await using (var client = await ConnectPipeAsync(name))
+        {
+            Assert.True(client.IsConnected);
+        }
+
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.False(await HostMcp.CLI.PersistentSessionManager.WaitForClientAsync(server, timeout.Token));
+    }
+
+    [Fact]
     public async Task ForegroundDaemon_UsesSingleInstanceAndStopsWithSuccess()
     {
         var cliAssembly = typeof(HostMcp.CLI.Program).Assembly.Location;

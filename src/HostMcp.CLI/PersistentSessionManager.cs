@@ -122,7 +122,10 @@ public static class PersistentSessionManager
 
                 try
                 {
-                    await server.WaitForConnectionAsync(idle.Token).ConfigureAwait(false);
+                    if (!await WaitForClientAsync(server, idle.Token).ConfigureAwait(false))
+                    {
+                        continue;
+                    }
                 }
                 catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
                 {
@@ -158,6 +161,22 @@ public static class PersistentSessionManager
                     Console.Error.WriteLine($"[hostmcp] ignored invalid or disconnected local client: {ex.Message}");
                 }
             }
+        }
+    }
+
+    internal static async Task<bool> WaitForClientAsync(NamedPipeServerStream server, CancellationToken cancellationToken)
+    {
+        const int ErrorNoData = unchecked((int)0x800700E8);
+        try
+        {
+            await server.WaitForConnectionAsync(cancellationToken).ConfigureAwait(false);
+            return true;
+        }
+        catch (IOException ex) when (ex.HResult == ErrorNoData)
+        {
+            // A client can connect and close between CreateNamedPipe and ConnectNamedPipe.
+            Console.Error.WriteLine($"[hostmcp] local client disconnected before accept: {ex.Message}");
+            return false;
         }
     }
 

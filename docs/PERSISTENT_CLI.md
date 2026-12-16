@@ -52,6 +52,9 @@ time, keeps connected sessions alive, and exits after five minutes without a req
 after `hostmcp daemon --stop`. Stopping it disposes the provider sessions but does not log off the
 host emulator.
 
+If a client connects and closes before the daemon accepts the connection, the daemon discards
+that connection and listens for the next client. No terminal operation has run at that point.
+
 The daemon does not replay a failed request. If the pipe closes or the daemon exits during an
 operation, the CLI reports the failure and the caller must inspect the host before deciding whether
 to issue another command. Cancelling a CLI command after sending a request does not cancel an
