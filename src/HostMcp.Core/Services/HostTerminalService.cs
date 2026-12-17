@@ -459,13 +459,14 @@ public sealed class HostTerminalService : IHostTerminalService
     public async Task<RunResult> HostRunStepsAsync(
         string session,
         string goal,
-        string steps,
+        string? steps = null,
         bool allowCloud = false,
         double threshold = 0.75,
         bool autoLabels = false,
         string? model = null,
         string? account = null,
         string? escalate = null,
+        string? allowed = null,
         CancellationToken cancellationToken = default)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(session);
@@ -473,6 +474,53 @@ public sealed class HostTerminalService : IHostTerminalService
 
         using var overrides = LocalDecision.Override(model, account, escalate);
         LocalDecision.EnsureEnabled(allowCloud, prefetch: true);
+        if (allowed is not null)
+        {
+            if (steps is not null || autoLabels)
+                throw new ArgumentException("Use allowed instead of steps and auto-labels.");
+
+            var connection = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
+            var original = await connection.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+            var expected = original.Buffer.ToCharArray();
+            return await LocalDecision.RunAllowedAsync(goal, allowed, operation => ValidateAllowedField(operation, original), async (operation, token) =>
+            {
+                try
+                {
+                    var index = operation.Args.GetProperty("fieldIndex").GetInt32();
+                    var field = original.Fields.Single(f => f.Index == index);
+                    if (operation.Action != "read_field")
+                        await _sync.WaitForReadyAsync(connection, cancellationToken: token).ConfigureAwait(false);
+
+                    // Check after waiting. Re-resolving the index in WriteFieldAsync could target a different screen.
+                    var current = await connection.GetScreenAsync(token).ConfigureAwait(false);
+                    var target = current.Fields.SingleOrDefault(f => f.Index == index);
+                    if (target is null || target with { Text = field.Text } != field ||
+                        current.Rows != original.Rows || current.Columns != original.Columns ||
+                        !current.Buffer.AsSpan().SequenceEqual(expected))
+                        throw new StaleTargetException("The approved screen or field changed.");
+
+                    if (operation.Action == "read_field")
+                        return new HostRunStepActionResult(index, Text: target.TrimmedText);
+                    if (operation.Action == "set_cursor")
+                    {
+                        await connection.SetCursorAsync(field.Row, field.Column, token).ConfigureAwait(false);
+                        return new HostRunStepActionResult(index, field.Row, field.Column);
+                    }
+
+                    var text = operation.Args.GetProperty("text").GetString()!.PadRight(field.Length);
+                    var offset = CoordinateMapper.ToOffset(field.Row, field.Column, original.Rows, original.Columns);
+                    text.CopyTo(0, expected, offset, text.Length);
+                    await connection.SetTextAsync(field.Row, field.Column, text, token).ConfigureAwait(false);
+                    return new HostRunStepActionResult(index);
+                }
+                catch (TerminalException ex)
+                {
+                    throw new InvalidOperationException(ex.Message, ex);
+                }
+            }, allowCloud, threshold, cancellationToken).ConfigureAwait(false);
+        }
+
+        ArgumentNullException.ThrowIfNull(steps);
         var runSteps = ParseRunStepInputs(steps);
 
         var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
@@ -1087,6 +1135,33 @@ public sealed class HostTerminalService : IHostTerminalService
 
             return steps;
         }
+    }
+
+    private static void ValidateAllowedField(AllowedAction operation, ScreenModel screen)
+    {
+        switch (operation.Action)
+        {
+            case "read_field":
+            case "set_cursor":
+                operation.RequireArguments("fieldIndex");
+                break;
+            case "write_field":
+                operation.RequireArguments("fieldIndex", "text");
+                if (operation.Args.GetProperty("text").ValueKind != JsonValueKind.String)
+                    throw new ArgumentException("write_field requires a text string.");
+                break;
+            default:
+                throw new ArgumentException("Allowed field actions are read_field, set_cursor and write_field.");
+        }
+
+        var field = operation.Args.GetProperty("fieldIndex");
+        if (field.ValueKind != JsonValueKind.Number || !field.TryGetInt32(out var index) || index < 0)
+            throw new ArgumentException("fieldIndex must be a non-negative integer.");
+        var target = screen.Fields.SingleOrDefault(f => f.Index == index && !f.IsHidden)
+            ?? throw new ArgumentException("The approved field must be visible on this screen.");
+        if (operation.Action == "write_field" &&
+            (target.IsProtected || operation.Args.GetProperty("text").GetString()!.Length > target.Length))
+            throw new ArgumentException("An approved write must fit an editable field.");
     }
 
     private static void ValidateRunStepArgs(JsonElement args, int number)

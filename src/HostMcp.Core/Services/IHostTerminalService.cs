@@ -278,6 +278,7 @@ public interface IHostTerminalService
     /// <param name="session">Emulator short name.</param>
     /// <param name="goal">The user's goal.</param>
     /// <param name="steps">JSON array of step strings or objects with text and local args.</param>
+    /// <param name="allowed">Alternative JSON array of approved field operations.</param>
     /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
     /// <param name="threshold">Confidence threshold.</param>
     /// <param name="autoLabels">Derive labels locally from protected screen text.</param>
@@ -291,13 +292,14 @@ public interface IHostTerminalService
     Task<RunResult> HostRunStepsAsync(
         [Description("Emulator short session name, for example 'A'.")] string session,
         [Description("The user's goal. Do not include credentials or other secrets.")] string goal,
-        [Description("JSON array of 1-20 steps (1-200 characters of text each): a string, or {\"text\":\"...\",\"args\":{\"text\":\"...\",\"keys\":\"...\"}}. Step text is sent to the model; args stay local.")] string steps,
+        [Description("JSON array of 1-20 steps (1-200 characters of text each): a string, or {\"text\":\"...\",\"args\":{\"text\":\"...\",\"keys\":\"...\"}}. Step text is sent to the model; args stay local. Omit when using allowed.")] string? steps = null,
         [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
         [Description("Confidence threshold 0.5-1 for a target and an action. Default 0.75.")] double threshold = 0.75,
         [Description("Derive labels locally from protected screen text. When enabled, those labels are sent to the model. Default false.")] bool autoLabels = false,
         [Description("Optional decision model for this call only: a preset ('ms11', 'luna') or a model ID. Overrides the saved configuration.")] string? model = null,
         [Description("Optional GitHub login whose gh token authenticates this call only (auth gh). Overrides the saved account.")] string? account = null,
         [Description("Optional escalation for this call only: 'auto', 'luna', 'ms11', 'none' or a model ID. Overrides the saved setting.")] string? escalate = null,
+        [Description("Instead of steps: JSON array of 1-20 approved {label,action,args} operations. Actions: read_field, set_cursor, write_field. Args: fieldIndex (zero-based), plus text for writes. Only goal, public labels and action names are sent; the model can reorder or skip entries.")] string? allowed = null,
         CancellationToken cancellationToken = default);
 
     /// <summary>Asks the decision model whether an expectation holds for the current screen.</summary>

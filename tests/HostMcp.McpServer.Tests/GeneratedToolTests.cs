@@ -176,6 +176,18 @@ public class GeneratedToolTests
     }
 
     [Fact]
+    public void NativeCliRouter_PreservesTheApprovedPairsWithoutMixingInSteps()
+    {
+        const string allowed = """[{"label":"Read heading","action":"read_field","args":{"fieldIndex":0}}]""";
+        string[] args = ["run-steps", "A", "--goal", "Check", "--allowed", allowed];
+        Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(args, out var run));
+        using var arguments = JsonDocument.Parse(run!.ArgumentsJson);
+        Assert.Equal(JsonValueKind.Null, arguments.RootElement[2].ValueKind);
+        Assert.Equal(allowed, arguments.RootElement[9].GetString());
+        Assert.False(HostMcp.CLI.Native.NativeCommandRouter.TryRoute([.. args, "--step", "Other"], out _));
+    }
+
+    [Fact]
     public void NativeCliRouter_RoutesDecisionCommandsWithTheSameServiceArguments()
     {
         Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(

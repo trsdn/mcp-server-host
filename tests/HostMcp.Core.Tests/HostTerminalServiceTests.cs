@@ -513,6 +513,75 @@ public class HostTerminalServiceTests
     }
 
     [Fact]
+    public async Task HostRunSteps_OnlyUsesTheSelectedApprovedFieldAndKeepsScreenAndValuesLocal()
+    {
+        using var endpoint = DecisionEndpoint.Start(
+            """{"answers":{"q0":{"choice":"c1","confidence":0.99}}}""",
+            """{"answers":{"q0":{"choice":"c2","confidence":0.99}}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            ArrangeSignOnScreen(session);
+            var result = await service.HostRunStepsAsync("A", "Fill the identifier", allowed: """
+                [
+                  {"label":"Read the heading","action":"read_field","args":{"fieldIndex":0}},
+                  {"label":"Fill identifier","action":"write_field","args":{"fieldIndex":1,"text":"LOCAL123"}}
+                ]
+                """);
+
+            Assert.Equal("completed", result.Outcome);
+            Assert.Equal("write_field", Assert.Single(result.Steps).Action);
+            Assert.Equal("LOCAL123", (await session.GetScreenAsync()).Fields[1].TrimmedText);
+            Assert.All(endpoint.RequestBodies, body =>
+            {
+                Assert.DoesNotContain("LOCAL123", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("fieldIndex", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("PASSWORD:", body, StringComparison.Ordinal);
+            });
+        }
+    }
+
+    [Theory]
+    [InlineData("""[{"label":"Read hidden","action":"read_field","args":{"fieldIndex":3}}]""")]
+    [InlineData("""[{"label":"Go","action":"send_keys","args":{"keys":"[enter]"}}]""")]
+    [InlineData("""[{"label":"Write","action":"write_field","args":{"fieldIndex":1,"text":"Too long for the field"}}]""")]
+    public async Task HostRunSteps_BoundedModeRejectsInvalidOrMixedRequestsBeforeInference(string allowed)
+    {
+        using var endpoint = DecisionEndpoint.Start("""{"answers":{}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            ArrangeSignOnScreen(provider.Sessions["A"]);
+            await Assert.ThrowsAsync<ArgumentException>(() => service.HostRunStepsAsync("A", "Check", allowed: allowed));
+            await Assert.ThrowsAsync<ArgumentException>(() => service.HostRunStepsAsync("A", "Check", "[]", allowed: allowed));
+            Assert.Equal(0, endpoint.RequestCount);
+        }
+    }
+
+    [Fact]
+    public async Task HostRunSteps_DoesNotWriteToAReplacementScreenWithTheSameFieldIndex()
+    {
+        using var endpoint = DecisionEndpoint.Start("""{"answers":{"q0":{"choice":"c0","confidence":0.99}}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            ArrangeSignOnScreen(session);
+            endpoint.BeforeReply = () => session.Poke(1, 1, "OTHER");
+            var result = await service.HostRunStepsAsync("A", "Fill identifier", allowed: """
+                [{"label":"Fill","action":"write_field","args":{"fieldIndex":1,"text":"LOCAL123"}}]
+                """);
+            Assert.Equal("stale", result.Outcome);
+            Assert.Equal(0, result.CompletedSteps);
+            Assert.Empty((await session.GetScreenAsync()).Fields[1].TrimmedText);
+        }
+    }
+
+    [Fact]
     public async Task HostRunSteps_DecidesEachStepOnTheCurrentScreenAndKeepsArgsLocal()
     {
         const string WriteSecondTarget = """
@@ -1022,6 +1091,8 @@ public class HostTerminalServiceTests
 
         public string[] RequestBodies => [.. _requestBodies];
 
+        public Action? BeforeReply { get; set; }
+
         public static DecisionEndpoint Start(params string[] responseBodies)
         {
             using var reservation = new TcpListener(IPAddress.Loopback, 0);
@@ -1074,6 +1145,7 @@ public class HostTerminalServiceTests
                     _requestBodies.Add(LastRequestBody);
                 }
 
+                BeforeReply?.Invoke();
                 var responseBody = _responseBodies[Math.Min(requestNumber - 1, _responseBodies.Length - 1)];
                 var response = Encoding.UTF8.GetBytes(responseBody);
                 context.Response.ContentType = "application/json";
