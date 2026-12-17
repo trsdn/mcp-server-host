@@ -6,7 +6,6 @@ using HostMcp.Core.Models;
 using HostMcp.Core.Providers;
 using HostMcp.Core.Services;
 using HostMcp.Core.Terminal;
-using LocalDecisions;
 using Xunit;
 
 namespace HostMcp.Core.Tests;
@@ -279,8 +278,9 @@ public class HostTerminalServiceTests
                 "Fill the user id and transaction code fields",
                 steps: ["user id field", "transaction code field"]);
 
-            var plan = Assert.IsType<PlanResult>(result);
+            var plan = Assert.IsType<HostChoosePlanResult>(result);
             Assert.Equal("selected", plan.Outcome);
+            Assert.Equal(["collect", "decide", "total"], plan.TimingsMs.Keys.Order());
             Assert.Equal(2, plan.Steps.Count);
             Assert.Equal(("user id field", "selected", "1", "write_field"),
                 (plan.Steps[0].Text, plan.Steps[0].Outcome, plan.Steps[0].Target, plan.Steps[0].Action));
@@ -298,6 +298,7 @@ public class HostTerminalServiceTests
             Assert.Equal(0, serialized.RootElement.GetProperty("escalations").GetInt32());
             Assert.Equal(14, serialized.RootElement.GetProperty("input_tokens").GetInt32());
             Assert.Equal(6, serialized.RootElement.GetProperty("output_tokens").GetInt32());
+            Assert.True(serialized.RootElement.GetProperty("timings_ms").TryGetProperty("collect", out _));
 
             using var request = JsonDocument.Parse(endpoint.LastRequestBody!);
             using var requestedPlan = JsonDocument.Parse(request.RootElement.GetProperty("input").GetString()!);
@@ -332,7 +333,7 @@ public class HostTerminalServiceTests
                 "Fill the user id and transaction code fields",
                 steps: ["user id field", "transaction code field"]);
 
-            var plan = Assert.IsType<PlanResult>(result);
+            var plan = Assert.IsType<HostChoosePlanResult>(result);
             Assert.Equal("partial", plan.Outcome);
             Assert.Equal("selected", plan.Steps[0].Outcome);
             Assert.Equal("1", plan.Steps[0].Target);
@@ -366,7 +367,7 @@ public class HostTerminalServiceTests
         {
             provider.Sessions["A"].AddField(1, 1, 8);
 
-            var result = Assert.IsType<DecisionResult>(
+            var result = Assert.IsType<HostChooseResult>(
                 await service.HostChooseAsync("A", "read the user id field"));
 
             Assert.Equal("selected", result.Outcome);
@@ -488,6 +489,196 @@ public class HostTerminalServiceTests
             Assert.Equal(string.Empty, (await session.GetScreenAsync()).Fields[1].TrimmedText);
             Assert.Equal(1, endpoint.RequestCount);
         }
+    }
+
+    [Fact]
+    public async Task HostChoose_SendsThePerCallModelOverride()
+    {
+        using var endpoint = DecisionEndpoint.Start("""
+            {"answers":{"q0":{"choice":"c0","confidence":0.99},"q1":{"choice":"c0","confidence":0.99}}}
+            """);
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            provider.Sessions["A"].AddField(1, 1, 8);
+
+            var result = Assert.IsType<HostChooseResult>(
+                await service.HostChooseAsync("A", "fill the field", model: "override-model"));
+
+            Assert.Equal("override-model", result.Model);
+            using var request = JsonDocument.Parse(endpoint.LastRequestBody!);
+            Assert.Equal("override-model", request.RootElement.GetProperty("model").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task HostRunSteps_DecidesEachStepOnTheCurrentScreenAndKeepsArgsLocal()
+    {
+        const string WriteSecondTarget = """
+            {"answers":{"q0":{"choice":"c1","confidence":0.99},"q1":{"choice":"c0","confidence":0.99}}}
+            """;
+        const string PressKeysOnTheKeyboard = """
+            {"answers":{"q0":{"choice":"c3","confidence":0.99},"q1":{"choice":"c3","confidence":0.99}}}
+            """;
+        using var endpoint = DecisionEndpoint.Start(WriteSecondTarget, PressKeysOnTheKeyboard, WriteSecondTarget);
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            ArrangeSignOnScreen(session);
+            session.EnqueueHostResponse(s =>
+            {
+                s.Clear();
+                s.Poke(1, 1, "MAIN MENU");
+                s.AddField(2, 1, 7, FieldAttributes.Protected, "OPTION:");
+                s.AddField(2, 9, 2);
+            });
+
+            var result = await service.HostRunStepsAsync(
+                "A",
+                "Sign on and open option 11",
+                """
+                    [
+                      {"text":"user id field","args":{"text":"RUN_SECRET"}},
+                      {"text":"press enter to sign on","args":{"keys":"[enter]"}},
+                      {"text":"menu option field","args":{"text":"11"}}
+                    ]
+                    """);
+
+            Assert.Equal("completed", result.Outcome);
+            Assert.Equal(3, result.CompletedSteps);
+            Assert.Equal(["1", "keyboard", "1"], result.Steps.Select(step => step.Target));
+            Assert.Equal(["write_field", "send_keys", "write_field"], result.Steps.Select(step => step.Action));
+            Assert.Equal(["observe", "decide", "act", "total"], result.TimingsMs.Keys);
+            var finalScreen = await session.GetScreenAsync();
+            Assert.StartsWith("MAIN MENU", finalScreen.Buffer, StringComparison.Ordinal);
+            Assert.Equal("11", finalScreen.Fields[1].TrimmedText);
+            Assert.Equal(3, endpoint.RequestCount);
+            Assert.All(endpoint.RequestBodies, body =>
+            {
+                Assert.DoesNotContain("RUN_SECRET", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("RUN_SECR", body, StringComparison.Ordinal);
+            });
+            Assert.Contains("press enter to sign on", endpoint.RequestBodies[2], StringComparison.Ordinal);
+
+            var json = await ToolInvoker.InvokeAsync("host_run_steps", () => Task.FromResult<object>(result));
+            Assert.DoesNotContain("RUN_SECRET", json, StringComparison.Ordinal);
+            using var serialized = JsonDocument.Parse(json);
+            Assert.Equal(1, serialized.RootElement.GetProperty("steps")[0].GetProperty("result").GetProperty("field_index").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task HostRunSteps_ReportsFailedAndAbstainedSteps()
+    {
+        using var endpoint = DecisionEndpoint.Start(
+            """{"answers":{"q0":{"choice":"c1","confidence":0.99},"q1":{"choice":"c0","confidence":0.99}}}""",
+            """{"answers":{}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            ArrangeSignOnScreen(provider.Sessions["A"]);
+
+            var failed = await service.HostRunStepsAsync("A", "Fill the user id", """["user id field"]""");
+            var abstained = await service.HostRunStepsAsync("A", "Fill the user id", """["user id field"]""");
+
+            Assert.Equal("failed", failed.Outcome);
+            Assert.Contains("args.text", Assert.Single(failed.Steps).Error, StringComparison.Ordinal);
+            Assert.Equal("abstained", abstained.Outcome);
+            Assert.Equal(0, abstained.CompletedSteps);
+            Assert.Equal(string.Empty, (await provider.Sessions["A"].GetScreenAsync()).Fields[1].TrimmedText);
+        }
+    }
+
+    [Theory]
+    [InlineData("""[{"text":"user id","args":{"value":"x"}}]""")]
+    [InlineData("""[{"text":"user id","args":{"text":5}}]""")]
+    [InlineData("""[{"text":"user id","value":"x"}]""")]
+    [InlineData("""[{"args":{"text":"x"}}]""")]
+    [InlineData("""[]""")]
+    [InlineData("""{"text":"user id"}""")]
+    public async Task HostRunSteps_RejectsInvalidStepsBeforeSendingRequest(string steps)
+    {
+        using var endpoint = DecisionEndpoint.Start("""{"answers":{}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, _) = Create();
+        using (manager)
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => service.HostRunStepsAsync("A", "Fill fields", steps));
+
+            Assert.Equal(0, endpoint.RequestCount);
+        }
+    }
+
+    [Fact]
+    public void ParseRunStepInputs_AcceptsStringsAndObjectsAndHidesInvalidKeys()
+    {
+        var steps = HostTerminalService.ParseRunStepInputs(
+            """["user id field", {"Text":"submit","Args":{"Keys":"[enter]"}}]""");
+
+        Assert.Equal(["user id field", "submit"], steps.Select(step => step.Text));
+        Assert.Null(steps[0].Args);
+        Assert.Equal("[enter]", steps[1].Args!.Value.GetProperty("Keys").GetString());
+
+        var error = Assert.Throws<ArgumentException>(() => HostTerminalService.ParseRunStepInputs(
+            """[{"text":"submit","args":{"keys":"KEY_SECRET[nope]"}}]"""));
+        Assert.DoesNotContain("KEY_SECRET", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HostVerify_SendsAMaskedScreenSummaryAndClassifiesTheProbability()
+    {
+        using var endpoint = DecisionEndpoint.Start("""
+            {"answers":{"verified":{"probability":0.95}},"usage":{"input_tokens":9,"output_tokens":1}}
+            """);
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            session.Poke(1, 1, "SIGN ON");
+            session.AddField(3, 1, 9, FieldAttributes.Protected, "PASSWORD:");
+            session.AddField(3, 11, 8, FieldAttributes.Hidden, "HUNTER22");
+
+            var result = await service.HostVerifyAsync("A", "the sign-on screen is shown");
+
+            Assert.Equal("verified", result.Outcome);
+            Assert.Equal(0.95, result.Probability);
+            Assert.Equal(9, result.InputTokens);
+            Assert.Equal(["collect", "decide", "total"], result.TimingsMs.Keys.Order());
+            var body = endpoint.LastRequestBody!;
+            Assert.Contains("SIGN ON", body, StringComparison.Ordinal);
+            Assert.Contains("PASSWORD:", body, StringComparison.Ordinal);
+            Assert.DoesNotContain("HUNTER22", body, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void CreateVerifyState_StaysWithinEightKilobytes()
+    {
+        const int Rows = 62;
+        const int Columns = 160;
+        var fields = Enumerable.Range(0, 60)
+            .Select(index => new ScreenField(index, index + 1, 1, 10, FieldAttributes.None, new string(' ', 10)))
+            .ToList();
+        var screen = new ScreenModel(
+            Rows,
+            Columns,
+            new string('X', Rows * Columns),
+            new CursorPosition(1, 1),
+            fields,
+            OiaStatus.Ready);
+
+        var state = HostTerminalService.CreateVerifyState(screen);
+
+        Assert.True(Encoding.UTF8.GetByteCount(state) <= 8 * 1024);
+        using var json = JsonDocument.Parse(state);
+        Assert.True(json.RootElement.GetProperty("truncated").GetBoolean());
+        Assert.InRange(json.RootElement.GetProperty("fields").GetArrayLength(), 1, 50);
+        Assert.StartsWith("XXXX", json.RootElement.GetProperty("text").GetString(), StringComparison.Ordinal);
     }
 
     [Fact]
@@ -829,7 +1020,7 @@ public class HostTerminalServiceTests
 
         public string? LastRequestBody { get; private set; }
 
-        public IReadOnlyList<string> RequestBodies => _requestBodies.ToArray();
+        public string[] RequestBodies => [.. _requestBodies];
 
         public static DecisionEndpoint Start(params string[] responseBodies)
         {
@@ -869,11 +1060,9 @@ public class HostTerminalServiceTests
                 {
                     context = await _listener.GetContextAsync();
                 }
-                catch (HttpListenerException) when (!_listener.IsListening)
-                {
-                    return;
-                }
-                catch (ObjectDisposedException)
+                // Dispose can close the listener between the IsListening check and GetContextAsync; that throws
+                // InvalidOperationException, ArgumentException or ObjectDisposedException, not HttpListenerException.
+                catch (Exception ex) when (ex is ObjectDisposedException || !_listener.IsListening)
                 {
                     return;
                 }

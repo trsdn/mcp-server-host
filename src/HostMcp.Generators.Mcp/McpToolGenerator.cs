@@ -21,6 +21,7 @@ public sealed class McpToolGenerator : IIncrementalGenerator
 {
     private const string McpToolAttributeName = "HostMcp.Core.Attributes.McpToolAttribute";
     private const string ToolNameAttributeName = "HostMcp.Core.Attributes.ToolNameAttribute";
+    private const string DestructiveToolAttributeName = "HostMcp.Core.Attributes.DestructiveToolAttribute";
     private const string DescriptionAttributeName = "System.ComponentModel.DescriptionAttribute";
     private const string CancellationTokenName = "System.Threading.CancellationToken";
 
@@ -137,7 +138,8 @@ public sealed class McpToolGenerator : IIncrementalGenerator
             method.Name,
             ResolveToolName(method),
             GetDescription(method),
-            parameters);
+            parameters,
+            method.GetAttributes().Any(a => a.AttributeClass?.ToDisplayString() == DestructiveToolAttributeName));
     }
 
     private static string ResolveToolName(IMethodSymbol method)
@@ -242,7 +244,7 @@ public sealed class McpToolGenerator : IIncrementalGenerator
     {
         sb.AppendLine("    /// <summary>MCP tool <c>" + method.ToolName + "</c>.</summary>");
         sb.AppendLine("    /// <returns>A JSON payload with the tool result, or a structured error.</returns>");
-        sb.AppendLine("    [McpServerTool(Name = \"" + method.ToolName + "\")]");
+        sb.AppendLine("    [McpServerTool(Name = \"" + method.ToolName + "\"" + (method.IsDestructive ? ", Destructive = true" : string.Empty) + ")]");
         if (!string.IsNullOrEmpty(method.Description))
         {
             sb.AppendLine("    [Description(\"" + Escape(method.Description!) + "\")]");
@@ -294,12 +296,13 @@ public sealed class McpToolGenerator : IIncrementalGenerator
 
     private sealed class MethodInfo
     {
-        public MethodInfo(string name, string toolName, string? description, List<ParameterInfo> parameters)
+        public MethodInfo(string name, string toolName, string? description, List<ParameterInfo> parameters, bool isDestructive)
         {
             Name = name;
             ToolName = toolName;
             Description = description;
             Parameters = parameters;
+            IsDestructive = isDestructive;
         }
 
         public string Name { get; }
@@ -309,6 +312,8 @@ public sealed class McpToolGenerator : IIncrementalGenerator
         public string? Description { get; }
 
         public List<ParameterInfo> Parameters { get; }
+
+        public bool IsDestructive { get; }
     }
 
     private sealed class ParameterInfo

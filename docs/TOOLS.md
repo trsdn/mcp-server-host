@@ -168,6 +168,9 @@ runs. After an Enter/AID key changes the screen, read the new screen and call `h
 | `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud decision endpoint. |
 | `steps` | string[]? | — | Optional 1-10 field-description steps (1-200 characters each), resolved in one decision call. Never include field values to type. |
 | `autoLabels` | bool | `false` | Derive each unprotected field's label locally from the protected/static text immediately to its left on the same row (falling back to the row above), trimming fill punctuation and limiting it to 40 characters. These derived prompt labels are sent to the model. |
+| `model` | string? | — | Decision model for this call only: a preset (`ms11`, `luna`) or a model ID. |
+| `account` | string? | — | GitHub login whose `gh` token authenticates this call only. |
+| `escalate` | string? | — | Escalation for this call only: `auto`, `luna`, `ms11`, `none` or a model ID. |
 
 The model receives the goal, the target IDs and labels, and supported command names only. By
 default, targets are described using field position and attributes; screen text and field values
@@ -181,11 +184,12 @@ Supported action proposals are `get_screen`, `read_field`, `write_field`, `get_t
 `send_keys`, `wait_for_ready`, `wait_for_text`, `search_text`, `get_cursor` and `set_cursor`.
 These are names of implemented tools; returning one is not an invocation.
 
-Returns `{ outcome, target, action, target_confidence, action_confidence, model, decision_ms, escalated, input_tokens, output_tokens }`.
+Returns `{ outcome, target, action, target_confidence, action_confidence, model, decision_ms, escalated, escalation_ms, input_tokens, output_tokens, timings_ms }`.
 The outcome is `selected` or `abstained`. A selected target is a field index string.
+`timings_ms` holds `collect` (reading the screen fields), `decide` and `total` in milliseconds.
 
 When `steps` is supplied, returns
-`{ outcome, steps: [{ step, text, outcome, target, action, target_confidence, action_confidence, model }], model, decision_ms, escalations, input_tokens, output_tokens }`.
+`{ outcome, steps: [{ step, text, outcome, target, action, target_confidence, action_confidence, model }], model, decision_ms, escalations, escalation_ms, input_tokens, output_tokens, timings_ms }`.
 The plan outcome is `selected`, `partial`, or `abstained`; each step outcome is `selected` or
 `abstained`. The `target` is the resolved field index string and is null for an abstained step.
 Use only selected entries when constructing a batch; do not infer targets or actions for abstained
@@ -209,6 +213,7 @@ are explicit and do not call the model. The only model-selected field actions ar
 | `targetLabelsJson` | string? | — | Optional field-index-to-non-sensitive-label map. |
 | `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud endpoint. |
 | `autoLabels` | bool | `false` | Derive prompt labels from protected/static screen text locally; those labels are sent to the model. |
+| `model` / `account` / `escalate` | string? | — | Per-call decision overrides, as for `host_choose`. |
 
 Example CLI invocation (keep the placeholders local and do not put their actual contents in
 `goal`, `text`, or `targetLabelsJson`):
@@ -226,6 +231,58 @@ each decision call and also summarized at the top level. The final screen summar
 dimensions, cursor/OIA state, and field positions/attributes; it omits screen text and field values.
 No action is guessed after an abstention or failure; later steps are marked `not_run`.
 
+### `host_run_steps` — decide each step on the current screen
+
+`host_run_steps` (CLI `run-steps`) runs 1-20 steps one at a time. Before each step it reads the
+screen fresh, offers the same field candidates as `host_choose` plus a `keyboard` target for
+whole-screen key presses, lets the model pick a target and one of `write_field`, `read_field`,
+`set_cursor` or `send_keys`, and executes it. It is marked destructive because it changes the
+host screen. Use `host_run` when the plan and the screen sequence are known in advance.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `session` | string | — | Emulator short name. |
+| `goal` | string | — | Goal; do not include credentials or secrets. |
+| `steps` | string | — | JSON array of strings or `{"text":"describe the step","args":{"text":"value to type","keys":"[enter]"}}` objects. Only `text` is sent to the model; `args` stay local. |
+| `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud endpoint. |
+| `threshold` | number | `0.75` | Confidence threshold 0.5-1 for the target and the action. |
+| `autoLabels` | bool | `false` | Derive prompt labels from protected/static screen text locally; those labels are sent to the model. |
+| `model` / `account` / `escalate` | string? | — | Per-call decision overrides, as for `host_choose`. |
+
+`write_field` types `args.text`; `send_keys` presses `args.keys` (on the chosen field, or anywhere
+for the `keyboard` target). Unknown args, non-string args and unknown mnemonics are rejected before
+any decision request. Returns
+`{ outcome, goal, steps: [{ step, text, outcome, target, target_label, action, target_confidence, action_confidence, model, escalated, result, error, timings_ms }], completed_steps, escalations, input_tokens, output_tokens, timings_ms }`
+with outcome `completed`, `abstained`, `stuck` (same target and action on an unchanged screen),
+`stale` (the field vanished twice) or `failed`, and `timings_ms` holding `observe`, `decide`,
+`act` and `total`.
+
+```powershell
+hostmcp run-steps A --goal "sign on" --steps-json steps.json --allow-cloud
+# steps.json: [{"text":"user id field","args":{"text":"<local value>"}},{"text":"press enter to sign on","args":{"keys":"[enter]"}}]
+```
+
+Repeat `--step "<text>"` for steps without args; they run before the `--steps-json` steps. The CLI
+exits non-zero unless the outcome is `completed`; `--steps-json -` reads standard input.
+
+### `host_verify` — check an expectation against the current screen
+
+`host_verify` (CLI `verify`) returns `verified`, `not-verified` or `uncertain` for an expectation
+such as "the main menu is shown". Unlike `host_choose`, it **sends a screen summary to the
+decision model**: cursor, keyboard lock, visible fields and the visible screen text with hidden
+fields blanked, capped at 8 KB. Do not use it on screens with data that must not leave the machine.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `session` | string | — | Emulator short name. |
+| `expectation` | string | — | What should be true, at most 500 characters (CLI `--expect`). |
+| `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud endpoint. |
+| `threshold` | number | `0.75` | Probability threshold 0.5-1 for `verified` or `not-verified`. |
+| `model` / `account` / `escalate` | string? | — | Per-call decision overrides, as for `host_choose`. |
+
+Returns `{ outcome, expectation, probability, threshold, model, decision_ms, escalated, input_tokens, output_tokens, timings_ms }`
+with `timings_ms` holding `collect`, `decide` and `total`. The CLI exits 0 for every outcome.
+
 ### CLI decision configuration
 
 Decision settings are opt-in and stored at `%APPDATA%\hostmcp\decision.json` by default. The
@@ -234,12 +291,16 @@ Decision settings are opt-in and stored at `%APPDATA%\hostmcp\decision.json` by 
 ```powershell
 hostmcp decision status
 hostmcp decision enable
+hostmcp decision set --preset luna --account <gh login>
 hostmcp decision set --endpoint http://127.0.0.1:8080/x --format decisions --model test-model --auth none --escalate none
 hostmcp decision disable
 hostmcp decision reset
 ```
 
-Each command prints the effective configuration as JSON. Environment variables override persisted
+Each command prints the effective configuration as JSON, including `account`, `escalate` and the
+resolved `escalation` model. `--preset ms11|luna` sets endpoint, format, model and `gh` auth;
+explicit options override it. `decision set` without options prints its usage, exits 1 and does
+not change the file. Environment variables override persisted
 values. `HOSTMCP_DECISION_CONFIG` changes the config file path.
 
 Decision configuration:

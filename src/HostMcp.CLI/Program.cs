@@ -70,13 +70,62 @@ public static class Program
                 .WithDescription("Proposes a terminal field/command or multi-step plan for a goal; never executes it.");
             config.AddCommand<ChooseCommand.RunCommand>("run")
                 .WithDescription("Executes a caller-authored multi-screen plan, stopping at the first abstained or failed step.");
+            config.AddCommand<RunStepsCommand>("run-steps")
+                .WithDescription("Runs 1-20 steps one at a time, deciding each against the current screen (changes the host screen).");
+            config.AddCommand<VerifyCommand>("verify")
+                .WithDescription("Asks the decision model whether an expectation holds for the current screen.");
             config.AddCommand<DecisionCommand>("decision")
                 .WithDescription("Shows or updates local decision configuration.");
             config.AddCommand<DaemonCommand>("daemon")
                 .WithDescription("Runs or stops the opt-in persistent local terminal session manager.");
         });
 
-        return app.Run(args);
+        return app.Run(NormalizeStdinArguments(StripQuietFlags(args)));
+    }
+
+    /// <summary>
+    /// Joins <c>--steps-json -</c> into <c>--steps-json=-</c> before <c>--</c>, because Spectre.Console.Cli parses a
+    /// bare <c>-</c> as an option without a name.
+    /// </summary>
+    /// <param name="args">Command line arguments.</param>
+    /// <returns>The arguments with stdin values attached to their option.</returns>
+    internal static string[] NormalizeStdinArguments(string[] args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var result = new List<string>(args.Length);
+        for (var i = 0; i < args.Length; i++)
+        {
+            if (args[i] == "--")
+            {
+                result.AddRange(args[i..]);
+                break;
+            }
+
+            if (string.Equals(args[i], "--steps-json", StringComparison.OrdinalIgnoreCase)
+                && i + 1 < args.Length
+                && args[i + 1] == "-")
+            {
+                result.Add("--steps-json=-");
+                i++;
+                continue;
+            }
+
+            result.Add(args[i]);
+        }
+
+        return [.. result];
+    }
+
+    /// <summary>Removes the global <c>-q</c>/<c>--quiet</c> flags (accepted for parity with the fast client) before <c>--</c>.</summary>
+    /// <param name="args">Command line arguments.</param>
+    /// <returns>The arguments without quiet flags.</returns>
+    internal static string[] StripQuietFlags(string[] args)
+    {
+        ArgumentNullException.ThrowIfNull(args);
+        var separator = Array.IndexOf(args, "--");
+        return args
+            .Where((arg, index) => (separator >= 0 && index >= separator) || (arg != "-q" && arg != "--quiet"))
+            .ToArray();
     }
 
     private static string GetVersion()
@@ -120,6 +169,25 @@ public class SessionSettings : HostSettings
     public string Session { get; set; } = "A";
 }
 
+/// <summary>Settings for decision commands that accept per-call decision overrides.</summary>
+public class DecisionSessionSettings : SessionSettings
+{
+    /// <summary>Gets or sets the per-call decision model or preset.</summary>
+    [CommandOption("--model <MODEL>")]
+    [Description("Decision model for this call only: ms11, luna or a model ID. Overrides the saved configuration.")]
+    public string? Model { get; set; }
+
+    /// <summary>Gets or sets the per-call GitHub account.</summary>
+    [CommandOption("--account <LOGIN>")]
+    [Description("GitHub login whose gh token is used for this call only (auth gh).")]
+    public string? Account { get; set; }
+
+    /// <summary>Gets or sets the per-call escalation.</summary>
+    [CommandOption("--escalate <MODEL|none>")]
+    [Description("Escalation for this call only: auto, luna, ms11, none or a model ID.")]
+    public string? Escalate { get; set; }
+}
+
 /// <summary>Shared helpers for CLI commands.</summary>
 public static class CommandSupport
 {
@@ -152,6 +220,11 @@ public static class CommandSupport
     /// <param name="value">Value to print.</param>
     public static void WriteJson(object value)
         => Console.WriteLine(JsonSerializer.Serialize(value, ToolInvoker.JsonOptions));
+
+    /// <summary>Prints a decision result as compact JSON without null properties, exactly like the fast client.</summary>
+    /// <param name="value">Value to print.</param>
+    public static void WriteDecisionJson(object value)
+        => Console.WriteLine(JsonOutput.WithoutNulls(JsonSerializer.Serialize(value, ToolInvoker.JsonOptions)));
 
     /// <summary>Prints an error message and returns the failure exit code.</summary>
     /// <param name="message">Message to print.</param>
@@ -231,9 +304,23 @@ public sealed class DecisionCommand : Command<DecisionCommand.Settings>
 
         /// <summary>Gets or sets the escalation model.</summary>
         [CommandOption("--escalate <MODEL|none>")]
-        [Description("Escalation model, auto, or none.")]
+        [Description("Escalation: auto, luna, ms11, none or a model ID.")]
         public string? Escalate { get; set; }
+
+        /// <summary>Gets or sets the preset applied before the other options.</summary>
+        [CommandOption("--preset <PRESET>")]
+        [Description("Preset endpoint, format and model: ms11 (System One) or luna (/v1/decisions).")]
+        public string? Preset { get; set; }
+
+        /// <summary>Gets or sets the GitHub account used for gh authentication.</summary>
+        [CommandOption("--account <LOGIN>")]
+        [Description("GitHub login whose gh token is used with --auth gh.")]
+        public string? Account { get; set; }
     }
+
+    /// <summary>Usage printed by <c>decision set</c> without options.</summary>
+    internal const string SetUsage =
+        "Usage: hostmcp decision set [--preset ms11|luna] [--endpoint <URL>] [--format systemone|decisions] [--model <MODEL>] [--auth gh|none|env:VAR] [--account <LOGIN>] [--escalate auto|luna|ms11|none|<MODEL>]";
 
     /// <inheritdoc />
     public override int Execute(CommandContext context, Settings settings, CancellationToken cancellationToken)
@@ -241,14 +328,29 @@ public sealed class DecisionCommand : Command<DecisionCommand.Settings>
         ArgumentNullException.ThrowIfNull(settings);
         var action = settings.Action.ToLowerInvariant();
         var hasOptions = settings.Endpoint is not null || settings.Format is not null ||
-            settings.Model is not null || settings.Auth is not null || settings.Escalate is not null;
+            settings.Model is not null || settings.Auth is not null || settings.Escalate is not null ||
+            settings.Preset is not null || settings.Account is not null;
+        if (action == "set" && !hasOptions)
+        {
+            Console.Error.WriteLine(SetUsage);
+            Console.Error.WriteLine("Nothing to set; the configuration was not changed.");
+            return 1;
+        }
+
         object result = action switch
         {
             "status" when !hasOptions => LocalDecision.Status(),
             "enable" when !hasOptions => LocalDecision.SetEnabled(true),
             "disable" when !hasOptions => LocalDecision.SetEnabled(false),
             "reset" when !hasOptions => LocalDecision.Reset(),
-            "set" => LocalDecision.Configure(settings.Endpoint, settings.Format, settings.Model, settings.Auth, settings.Escalate),
+            "set" => LocalDecision.Configure(
+                settings.Endpoint,
+                settings.Format,
+                settings.Model,
+                settings.Auth,
+                settings.Escalate,
+                settings.Account,
+                settings.Preset),
             "status" or "enable" or "disable" or "reset" =>
                 throw new ArgumentException($"The decision '{action}' action does not accept configuration options."),
             _ => throw new ArgumentException("Use decision status|enable|disable|reset|set."),
@@ -992,7 +1094,7 @@ public sealed class BatchCommand : AsyncCommand<BatchCommand.Settings>
 public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
 {
     /// <summary>Settings for choose.</summary>
-    public sealed class Settings : SessionSettings
+    public sealed class Settings : DecisionSessionSettings
     {
         /// <summary>Gets or sets the user's goal.</summary>
         [CommandOption("--goal <GOAL>")]
@@ -1030,16 +1132,34 @@ public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
         using (manager)
         {
             var result = await service
-                .HostChooseAsync(settings.Session, settings.Goal, settings.TargetLabelsJson, settings.AllowCloud, steps, cancellationToken, settings.AutoLabels)
+                .HostChooseAsync(
+                    settings.Session,
+                    settings.Goal,
+                    settings.TargetLabelsJson,
+                    settings.AllowCloud,
+                    steps,
+                    cancellationToken,
+                    settings.AutoLabels,
+                    settings.Model,
+                    settings.Account,
+                    settings.Escalate)
                 .ConfigureAwait(false);
 
             if (settings.Json)
             {
-                CommandSupport.WriteJson(result);
+                CommandSupport.WriteDecisionJson(result);
                 return 0;
             }
 
-            if (result is PlanResult plan)
+            if (result is JsonElement element)
+            {
+                // The persistent session manager returns the untyped result as JSON.
+                result = element.TryGetProperty("steps", out _)
+                    ? element.Deserialize<HostChoosePlanResult>(ToolInvoker.JsonOptions)!
+                    : element.Deserialize<HostChooseResult>(ToolInvoker.JsonOptions)!;
+            }
+
+            if (result is HostChoosePlanResult plan)
             {
                 Console.WriteLine($"Outcome: {plan.Outcome}");
                 foreach (var step in plan.Steps)
@@ -1058,8 +1178,9 @@ public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
                 Console.WriteLine($"Escalations: {plan.Escalations.ToString(CultureInfo.InvariantCulture)}");
                 Console.WriteLine($"Input tokens: {plan.InputTokens.ToString(CultureInfo.InvariantCulture)}");
                 Console.WriteLine($"Output tokens: {plan.OutputTokens.ToString(CultureInfo.InvariantCulture)}");
+                Console.WriteLine($"Timings: {FormatTimings(plan.TimingsMs)}");
             }
-            else if (result is DecisionResult decision)
+            else if (result is HostChooseResult decision)
             {
                 Console.WriteLine($"Outcome: {decision.Outcome}");
                 Console.WriteLine($"Target: {decision.Target ?? "(none)"}");
@@ -1071,6 +1192,7 @@ public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
                 Console.WriteLine($"Escalated: {decision.Escalated}");
                 Console.WriteLine($"Input tokens: {decision.InputTokens.ToString(CultureInfo.InvariantCulture)}");
                 Console.WriteLine($"Output tokens: {decision.OutputTokens.ToString(CultureInfo.InvariantCulture)}");
+                Console.WriteLine($"Timings: {FormatTimings(decision.TimingsMs)}");
             }
             else
             {
@@ -1082,11 +1204,14 @@ public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
         }
     }
 
+    private static string FormatTimings(IReadOnlyDictionary<string, long> timingsMs)
+        => string.Join(", ", timingsMs.Select(pair => string.Create(CultureInfo.InvariantCulture, $"{pair.Key} {pair.Value} ms")));
+
     /// <summary>Executes a caller-authored multi-screen plan.</summary>
     public sealed class RunCommand : AsyncCommand<RunCommand.Settings>
     {
         /// <summary>Settings for run.</summary>
-        public sealed class Settings : SessionSettings
+        public sealed class Settings : DecisionSessionSettings
         {
             /// <summary>Gets or sets the user's goal.</summary>
             [CommandOption("--goal <GOAL>")]
@@ -1134,7 +1259,10 @@ public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
                     settings.TargetLabelsJson,
                     settings.AllowCloud,
                     settings.AutoLabels,
-                    cancellationToken).ConfigureAwait(false);
+                    cancellationToken,
+                    settings.Model,
+                    settings.Account,
+                    settings.Escalate).ConfigureAwait(false);
 
                 if (settings.Json)
                 {
@@ -1198,6 +1326,126 @@ public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
         catch (JsonException ex)
         {
             throw new ArgumentException("--steps must be a valid JSON array of strings.", nameof(json), ex);
+        }
+    }
+}
+
+/// <summary>Runs steps one at a time, deciding each against the current screen.</summary>
+public sealed class RunStepsCommand : AsyncCommand<RunStepsCommand.Settings>
+{
+    /// <summary>Settings for run-steps.</summary>
+    public sealed class Settings : DecisionSessionSettings
+    {
+        /// <summary>Gets or sets the user's goal.</summary>
+        [CommandOption("--goal <GOAL>")]
+        [Description("Goal for the run. Do not include credentials or other secrets.")]
+        public string Goal { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the step texts.</summary>
+        [CommandOption("--step <TEXT>")]
+        [Description("A step (1-200 characters), sent to the model. Repeat for several steps; they run before --steps-json steps.")]
+        public string[]? Steps { get; set; }
+
+        /// <summary>Gets or sets the steps JSON file, or - for standard input.</summary>
+        [CommandOption("--steps-json <FILE>")]
+        [Description("File (or - for stdin) with a JSON array of steps: strings or {\"text\":\"...\",\"args\":{\"text\":\"value to type\",\"keys\":\"[[enter]]\"}}. Args stay local.")]
+        public string? StepsJson { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether to permit a configured cloud decision endpoint.</summary>
+        [CommandOption("--allow-cloud")]
+        [Description("Explicitly permit a configured cloud decision endpoint. Default false.")]
+        public bool AllowCloud { get; set; }
+
+        /// <summary>Gets or sets the confidence threshold.</summary>
+        [CommandOption("--threshold <THRESHOLD>")]
+        [Description("Confidence threshold 0.5-1. Default 0.75.")]
+        public double Threshold { get; set; } = 0.75;
+
+        /// <summary>Gets or sets whether to derive target labels from protected screen text.</summary>
+        [CommandOption("--auto-labels")]
+        [Description("Derive labels locally from protected screen text. These prompt labels are sent to the model. Default false.")]
+        public bool AutoLabels { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var stepsJson = settings.StepsJson switch
+        {
+            null => null,
+            "-" => await Console.In.ReadToEndAsync(cancellationToken).ConfigureAwait(false),
+            var path => await File.ReadAllTextAsync(Path.GetFullPath(path), cancellationToken).ConfigureAwait(false),
+        };
+        var stepTexts = settings.Steps ?? [];
+        if (stepTexts.Length == 0 && stepsJson is null)
+        {
+            throw new ArgumentException("Pass at least one --step or --steps-json.");
+        }
+
+        var steps = JsonOutput.CombineSteps(stepTexts, stepsJson);
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.HostRunStepsAsync(
+                settings.Session,
+                settings.Goal,
+                steps,
+                settings.AllowCloud,
+                settings.Threshold,
+                settings.AutoLabels,
+                settings.Model,
+                settings.Account,
+                settings.Escalate,
+                cancellationToken).ConfigureAwait(false);
+
+            CommandSupport.WriteDecisionJson(result);
+            return result.Outcome == "completed" ? 0 : 1;
+        }
+    }
+}
+
+/// <summary>Asks the decision model whether an expectation holds for the current screen.</summary>
+public sealed class VerifyCommand : AsyncCommand<VerifyCommand.Settings>
+{
+    /// <summary>Settings for verify.</summary>
+    public sealed class Settings : DecisionSessionSettings
+    {
+        /// <summary>Gets or sets the expectation.</summary>
+        [CommandOption("--expect <TEXT>")]
+        [Description("What should be true about the current screen (at most 500 characters). The visible screen text is sent to the model.")]
+        public string Expect { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets a value indicating whether to permit a configured cloud decision endpoint.</summary>
+        [CommandOption("--allow-cloud")]
+        [Description("Explicitly permit a configured cloud decision endpoint. Default false.")]
+        public bool AllowCloud { get; set; }
+
+        /// <summary>Gets or sets the probability threshold.</summary>
+        [CommandOption("--threshold <THRESHOLD>")]
+        [Description("Probability threshold 0.5-1 for verified or not-verified. Default 0.75.")]
+        public double Threshold { get; set; } = 0.75;
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service.HostVerifyAsync(
+                settings.Session,
+                settings.Expect,
+                settings.AllowCloud,
+                settings.Threshold,
+                settings.Model,
+                settings.Account,
+                settings.Escalate,
+                cancellationToken).ConfigureAwait(false);
+
+            CommandSupport.WriteDecisionJson(result);
+            return 0;
         }
     }
 }

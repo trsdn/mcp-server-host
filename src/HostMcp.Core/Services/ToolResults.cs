@@ -1,5 +1,6 @@
 using HostMcp.Core.Models;
 using HostMcp.Core.Terminal;
+using LocalDecisions;
 
 namespace HostMcp.Core.Services;
 
@@ -305,3 +306,167 @@ public sealed record HostRunResult(
     long DecisionMs,
     int InputTokens,
     int OutputTokens);
+
+/// <summary>A single-step <c>host_choose</c> proposal with local timings.</summary>
+/// <param name="Outcome">selected or abstained.</param>
+/// <param name="Target">Selected field index, or null when abstained.</param>
+/// <param name="Action">Proposed host command, or null when abstained.</param>
+/// <param name="TargetConfidence">Model confidence for the target.</param>
+/// <param name="ActionConfidence">Model confidence for the action.</param>
+/// <param name="Model">Model whose answer is used.</param>
+/// <param name="DecisionMs">Decision call duration reported by the decision helper.</param>
+public sealed record HostChooseResult(
+    string Outcome,
+    string? Target,
+    string? Action,
+    double? TargetConfidence,
+    double? ActionConfidence,
+    string Model,
+    long DecisionMs)
+{
+    /// <summary>Gets a value indicating whether the escalation model answered.</summary>
+    public bool Escalated { get; init; }
+
+    /// <summary>Gets the milliseconds spent in the escalation call (included in <see cref="DecisionMs"/>).</summary>
+    public long EscalationMs { get; init; }
+
+    /// <summary>Gets the input tokens reported by the decision endpoint(s).</summary>
+    public int InputTokens { get; init; }
+
+    /// <summary>Gets the output tokens reported by the decision endpoint(s).</summary>
+    public int OutputTokens { get; init; }
+
+    /// <summary>Gets the collect (screen and candidates), decide and total milliseconds.</summary>
+    public IReadOnlyDictionary<string, long> TimingsMs { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>Copies a decision result and attaches the local timings.</summary>
+    /// <param name="result">Decision helper result.</param>
+    /// <param name="timingsMs">Local timings.</param>
+    /// <returns>The wire model.</returns>
+    public static HostChooseResult From(DecisionResult result, IReadOnlyDictionary<string, long> timingsMs)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        return new HostChooseResult(
+            result.Outcome,
+            result.Target,
+            result.Action,
+            result.TargetConfidence,
+            result.ActionConfidence,
+            result.Model,
+            result.DecisionMs)
+        {
+            Escalated = result.Escalated,
+            EscalationMs = result.EscalationMs,
+            InputTokens = result.InputTokens,
+            OutputTokens = result.OutputTokens,
+            TimingsMs = timingsMs,
+        };
+    }
+}
+
+/// <summary>A multi-step <c>host_choose</c> plan proposal with local timings.</summary>
+/// <param name="Outcome">selected, partial or abstained.</param>
+/// <param name="Steps">Per-step proposals resolved against the same screen.</param>
+/// <param name="Model">Fast decision model.</param>
+/// <param name="DecisionMs">Decision call duration reported by the decision helper.</param>
+public sealed record HostChoosePlanResult(
+    string Outcome,
+    IReadOnlyList<PlanStep> Steps,
+    string Model,
+    long DecisionMs)
+{
+    /// <summary>Gets the number of steps the escalation model was asked about.</summary>
+    public int Escalations { get; init; }
+
+    /// <summary>Gets the milliseconds spent in the escalation call (included in <see cref="DecisionMs"/>).</summary>
+    public long EscalationMs { get; init; }
+
+    /// <summary>Gets the input tokens reported by the decision endpoint(s).</summary>
+    public int InputTokens { get; init; }
+
+    /// <summary>Gets the output tokens reported by the decision endpoint(s).</summary>
+    public int OutputTokens { get; init; }
+
+    /// <summary>Gets the collect (screen and candidates), decide and total milliseconds.</summary>
+    public IReadOnlyDictionary<string, long> TimingsMs { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>Copies a plan result and attaches the local timings.</summary>
+    /// <param name="result">Decision helper plan result.</param>
+    /// <param name="timingsMs">Local timings.</param>
+    /// <returns>The wire model.</returns>
+    public static HostChoosePlanResult From(PlanResult result, IReadOnlyDictionary<string, long> timingsMs)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        return new HostChoosePlanResult(result.Outcome, result.Steps, result.Model, result.DecisionMs)
+        {
+            Escalations = result.Escalations,
+            EscalationMs = result.EscalationMs,
+            InputTokens = result.InputTokens,
+            OutputTokens = result.OutputTokens,
+            TimingsMs = timingsMs,
+        };
+    }
+}
+
+/// <summary>A <c>host_verify</c> answer with local timings.</summary>
+/// <param name="Outcome">verified, not-verified or uncertain.</param>
+/// <param name="Expectation">The checked expectation.</param>
+/// <param name="Probability">Model probability that the expectation holds, when reported.</param>
+/// <param name="Threshold">Probability threshold used for verified and not-verified.</param>
+/// <param name="Model">Model whose answer is used.</param>
+/// <param name="DecisionMs">Decision call duration reported by the decision helper.</param>
+public sealed record HostVerifyResult(
+    string Outcome,
+    string Expectation,
+    double? Probability,
+    double Threshold,
+    string Model,
+    long DecisionMs)
+{
+    /// <summary>Gets a value indicating whether the escalation model answered.</summary>
+    public bool Escalated { get; init; }
+
+    /// <summary>Gets the input tokens reported by the decision endpoint(s).</summary>
+    public int InputTokens { get; init; }
+
+    /// <summary>Gets the output tokens reported by the decision endpoint(s).</summary>
+    public int OutputTokens { get; init; }
+
+    /// <summary>Gets the collect (screen summary), decide and total milliseconds.</summary>
+    public IReadOnlyDictionary<string, long> TimingsMs { get; init; } = new Dictionary<string, long>();
+
+    /// <summary>Copies a verify result and attaches the local timings.</summary>
+    /// <param name="result">Decision helper verify result.</param>
+    /// <param name="timingsMs">Local timings.</param>
+    /// <returns>The wire model.</returns>
+    public static HostVerifyResult From(VerifyResult result, IReadOnlyDictionary<string, long> timingsMs)
+    {
+        ArgumentNullException.ThrowIfNull(result);
+        return new HostVerifyResult(
+            result.Outcome,
+            result.Expectation,
+            result.Probability,
+            result.Threshold,
+            result.Model,
+            result.DecisionMs)
+        {
+            Escalated = result.Escalated,
+            InputTokens = result.InputTokens,
+            OutputTokens = result.OutputTokens,
+            TimingsMs = timingsMs,
+        };
+    }
+}
+
+/// <summary>What one executed <c>host_run_steps</c> action returned; field values typed by the step are never echoed.</summary>
+/// <param name="FieldIndex">Field the action used, when it targeted a field.</param>
+/// <param name="CursorRow">Cursor row after the action, when known.</param>
+/// <param name="CursorColumn">Cursor column after the action, when known.</param>
+/// <param name="InputInhibited">Keyboard lock after a key press, when known.</param>
+/// <param name="Text">Content read by <c>read_field</c>; empty for hidden fields.</param>
+public sealed record HostRunStepActionResult(
+    int? FieldIndex,
+    int? CursorRow = null,
+    int? CursorColumn = null,
+    bool? InputInhibited = null,
+    string? Text = null);
