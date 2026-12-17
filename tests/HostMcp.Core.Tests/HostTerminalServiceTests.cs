@@ -1,7 +1,12 @@
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+using System.Text.Json;
 using HostMcp.Core.Models;
 using HostMcp.Core.Providers;
 using HostMcp.Core.Services;
 using HostMcp.Core.Terminal;
+using LocalDecisions;
 using Xunit;
 
 namespace HostMcp.Core.Tests;
@@ -137,6 +142,351 @@ public class HostTerminalServiceTests
             ArrangeSignOnScreen(provider.Sessions["A"]);
 
             await Assert.ThrowsAsync<ArgumentException>(() => service.ReadFieldAsync("A"));
+        }
+    }
+
+    [Fact]
+    public void HostChooseTargets_UseOnlyFieldMetadataOrCallerLabels()
+    {
+        var fields = new[]
+        {
+            new ScreenField(0, 1, 1, 8, FieldAttributes.Protected, "ACCOUNT "),
+            new ScreenField(1, 2, 1, 12, FieldAttributes.None, "PRIVATE VALUE"),
+            new ScreenField(2, 3, 1, 8, FieldAttributes.Hidden, "PASSWORD"),
+        };
+
+        var targets = HostTerminalService.CreateDecisionTargets(fields, """{"1":"account search"}""");
+        var metadataTargets = HostTerminalService.CreateDecisionTargets(fields, null);
+
+        Assert.Equal(["1"], targets.Keys);
+        Assert.Equal("account search", targets["1"]);
+        Assert.Equal(["0", "1"], metadataTargets.Keys.Order());
+        Assert.Contains("row 1", metadataTargets["0"], StringComparison.Ordinal);
+        var allLabels = string.Join(' ', targets.Values.Concat(metadataTargets.Values));
+        Assert.DoesNotContain("ACCOUNT", allLabels, StringComparison.Ordinal);
+        Assert.DoesNotContain("PRIVATE VALUE", allLabels, StringComparison.Ordinal);
+        Assert.DoesNotContain("PASSWORD", allLabels, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void HostChooseTargets_RejectLabelsForHiddenOrUnknownFields()
+    {
+        var fields = new[]
+        {
+            new ScreenField(0, 1, 1, 8, FieldAttributes.Hidden, "PASSWORD"),
+        };
+
+        Assert.Throws<ArgumentException>(
+            () => HostTerminalService.CreateDecisionTargets(fields, """{"0":"password"}"""));
+    }
+
+    [Fact]
+    public async Task HostChooseAutoLabels_UsesFakeScreenTextAndOmitsHiddenFields()
+    {
+        var provider = FakeTerminalProvider.CreateDemo();
+        var screen = await provider.Sessions["A"].GetScreenAsync();
+
+        var targets = HostTerminalService.CreateDecisionTargets(screen, null, autoLabels: true);
+
+        Assert.Equal(["0"], targets.Keys);
+        Assert.Equal("Userid", targets["0"]);
+        Assert.DoesNotContain("Password", string.Join(' ', targets.Values), StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task HostChooseAutoLabels_UsesProtectedTextAndFallsBackToTheRowAbove()
+    {
+        var session = new FakeTerminalSession();
+        session.Poke(2, 1, "SECRET99 HIDDENXX    Account____:");
+        session.AddField(2, 1, 8, FieldAttributes.None, "SECRET99");
+        session.AddField(2, 10, 8, FieldAttributes.Hidden | FieldAttributes.Protected, "HIDDENXX");
+        session.AddField(3, 30, 8);
+        var screen = await session.GetScreenAsync();
+
+        var targets = HostTerminalService.CreateDecisionTargets(screen, null, autoLabels: true);
+
+        Assert.Equal("Account", targets["2"]);
+        var allLabels = string.Join(' ', targets.Values);
+        Assert.DoesNotContain("SECRET99", allLabels, StringComparison.Ordinal);
+        Assert.DoesNotContain("HIDDENXX", allLabels, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task HostChooseAutoLabels_ExplicitLabelsWinAndLabelsAreLimitedToFortyCharacters()
+    {
+        var session = new FakeTerminalSession();
+        session.Poke(1, 1, new string('A', 50) + "::::");
+        session.AddField(1, 56, 8);
+        var screen = await session.GetScreenAsync();
+
+        var autoTargets = HostTerminalService.CreateDecisionTargets(screen, null, autoLabels: true);
+        var customTargets = HostTerminalService.CreateDecisionTargets(
+            screen,
+            """{"0":"caller label"}""",
+            autoLabels: true);
+
+        Assert.Equal(40, autoTargets["0"].Length);
+        Assert.Equal("caller label", customTargets["0"]);
+    }
+
+    [Fact]
+    public async Task HostChoose_RequiresDecisionSwitchBeforeConnecting()
+    {
+        var previous = Environment.GetEnvironmentVariable("HOSTMCP_DECISIONS");
+        Environment.SetEnvironmentVariable("HOSTMCP_DECISIONS", "off");
+        try
+        {
+            var (service, manager, _) = Create();
+            using (manager)
+            {
+                var error = await Assert.ThrowsAsync<InvalidOperationException>(
+                    () => service.HostChooseAsync("not-a-session", "find an input field"));
+
+                Assert.Contains("HOSTMCP_DECISIONS", error.Message, StringComparison.OrdinalIgnoreCase);
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOSTMCP_DECISIONS", previous);
+        }
+    }
+
+    [Fact]
+    public async Task HostChoosePlan_MapsBothStepsInOneDecisionRequest()
+    {
+        const string Response = """
+            {"answers":{
+              "q0":{"choice":"c1","confidence":0.99},
+              "q1":{"choice":"c2","confidence":0.99},
+              "q2":{"choice":"c3","confidence":0.99},
+              "q3":{"choice":"c2","confidence":0.99}
+            },
+            "usage":{"input_tokens":14,"output_tokens":6}}
+            """;
+        using var endpoint = DecisionEndpoint.Start(Response);
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            session.AddField(1, 1, 8, FieldAttributes.Protected, "USER ID:");
+            session.AddField(1, 11, 8);
+            session.AddField(2, 1, 12, FieldAttributes.Protected, "TRANSACTION:");
+            session.AddField(2, 15, 8);
+
+            var result = await service.HostChooseAsync(
+                "A",
+                "Fill the user id and transaction code fields",
+                steps: ["user id field", "transaction code field"]);
+
+            var plan = Assert.IsType<PlanResult>(result);
+            Assert.Equal("selected", plan.Outcome);
+            Assert.Equal(2, plan.Steps.Count);
+            Assert.Equal(("user id field", "selected", "1", "write_field"),
+                (plan.Steps[0].Text, plan.Steps[0].Outcome, plan.Steps[0].Target, plan.Steps[0].Action));
+            Assert.Equal("test-model", plan.Steps[0].Model);
+            Assert.Equal(("transaction code field", "selected", "3", "write_field"),
+                (plan.Steps[1].Text, plan.Steps[1].Outcome, plan.Steps[1].Target, plan.Steps[1].Action));
+            Assert.Equal(1, endpoint.RequestCount);
+
+            var json = await ToolInvoker.InvokeAsync("host_choose", () => Task.FromResult<object>(result));
+            using var serialized = JsonDocument.Parse(json);
+            Assert.Equal("selected", serialized.RootElement.GetProperty("outcome").GetString());
+            Assert.Equal("1", serialized.RootElement.GetProperty("steps")[0].GetProperty("target").GetString());
+            Assert.Equal("test-model", serialized.RootElement.GetProperty("steps")[0].GetProperty("model").GetString());
+            Assert.Equal("test-model", serialized.RootElement.GetProperty("model").GetString());
+            Assert.Equal(0, serialized.RootElement.GetProperty("escalations").GetInt32());
+            Assert.Equal(14, serialized.RootElement.GetProperty("input_tokens").GetInt32());
+            Assert.Equal(6, serialized.RootElement.GetProperty("output_tokens").GetInt32());
+
+            using var request = JsonDocument.Parse(endpoint.LastRequestBody!);
+            using var requestedPlan = JsonDocument.Parse(request.RootElement.GetProperty("input").GetString()!);
+            Assert.Equal(2, requestedPlan.RootElement.GetProperty("plan").GetArrayLength());
+        }
+    }
+
+    [Fact]
+    public async Task HostChoosePlan_ReturnsPartialWhenOneStepIsBelowThreshold()
+    {
+        const string Response = """
+            {"answers":{
+              "q0":{"choice":"c1","confidence":0.99},
+              "q1":{"choice":"c2","confidence":0.99},
+              "q2":{"choice":"c3","confidence":0.70},
+              "q3":{"choice":"c2","confidence":0.99}
+            }}
+            """;
+        using var endpoint = DecisionEndpoint.Start(Response);
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            session.AddField(1, 1, 8, FieldAttributes.Protected, "USER ID:");
+            session.AddField(1, 11, 8);
+            session.AddField(2, 1, 12, FieldAttributes.Protected, "TRANSACTION:");
+            session.AddField(2, 15, 8);
+
+            var result = await service.HostChooseAsync(
+                "A",
+                "Fill the user id and transaction code fields",
+                steps: ["user id field", "transaction code field"]);
+
+            var plan = Assert.IsType<PlanResult>(result);
+            Assert.Equal("partial", plan.Outcome);
+            Assert.Equal("selected", plan.Steps[0].Outcome);
+            Assert.Equal("1", plan.Steps[0].Target);
+            Assert.Equal("abstained", plan.Steps[1].Outcome);
+            Assert.Null(plan.Steps[1].Target);
+            Assert.Equal(1, endpoint.RequestCount);
+        }
+    }
+
+    [Fact]
+    public async Task HostChoose_ReportsEscalationAndCombinedTokenUsage()
+    {
+        const string FastResponse = """
+                {"answers":{
+                  "q0":{"choice":"c0","confidence":0.50},
+                  "q1":{"choice":"c0","confidence":0.99}
+                },
+                "usage":{"input_tokens":2,"output_tokens":1}}
+                """;
+        const string EscalationResponse = """
+                {"answers":{
+                  "q0":{"choice":"c0","confidence":0.99},
+                  "q1":{"choice":"c1","confidence":0.99}
+                },
+                "usage":{"input_tokens":5,"output_tokens":3}}
+                """;
+        using var endpoint = DecisionEndpoint.Start(FastResponse, EscalationResponse);
+        using var environment = new DecisionEnvironment(endpoint.Address, "test-escalator");
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            provider.Sessions["A"].AddField(1, 1, 8);
+
+            var result = Assert.IsType<DecisionResult>(
+                await service.HostChooseAsync("A", "read the user id field"));
+
+            Assert.Equal("selected", result.Outcome);
+            Assert.Equal("read_field", result.Action);
+            Assert.True(result.Escalated);
+            Assert.Equal("test-escalator", result.Model);
+            Assert.Equal(7, result.InputTokens);
+            Assert.Equal(4, result.OutputTokens);
+
+            var json = await ToolInvoker.InvokeAsync("host_choose", () => Task.FromResult<object>(result));
+            using var serialized = JsonDocument.Parse(json);
+            Assert.True(serialized.RootElement.GetProperty("escalated").GetBoolean());
+            Assert.Equal(7, serialized.RootElement.GetProperty("input_tokens").GetInt32());
+            Assert.Equal(4, serialized.RootElement.GetProperty("output_tokens").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task HostChoosePlan_RejectsInvalidStepsBeforeSendingRequest()
+    {
+        using var endpoint = DecisionEndpoint.Start("""{"answers":{}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, _) = Create();
+        using (manager)
+        {
+            await Assert.ThrowsAsync<ArgumentException>(() => service.HostChooseAsync(
+                "A",
+                "Fill fields",
+                steps: ["valid step", new string('x', 201)]));
+
+            Assert.Equal(0, endpoint.RequestCount);
+        }
+    }
+
+    [Fact]
+    public async Task HostRun_ResolvesFieldsPerScreenAndKeepsValuesOutOfDecisionRequests()
+    {
+        const string FirstResponse = """
+                {"answers":{
+                  "q0":{"choice":"c1","confidence":0.99},
+                  "q1":{"choice":"c0","confidence":0.99}
+                }}
+                """;
+        const string SecondResponse = """
+                {"answers":{
+                  "q0":{"choice":"c3","confidence":0.99},
+                  "q1":{"choice":"c0","confidence":0.99}
+                }}
+                """;
+        using var endpoint = DecisionEndpoint.Start(FirstResponse, SecondResponse);
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            ArrangeSignOnScreen(session);
+            session.EnqueueHostResponse(s =>
+            {
+                s.Poke(4, 1, "TRANSACTION >>>:");
+                s.AddField(4, 21, 8);
+            });
+
+            var result = await service.HostRunAsync(
+                "A",
+                "Fill the user id then transaction fields",
+                """
+                    [
+                      {"text":"user id field","value":"userId"},
+                      {"text":"submit the sign-on screen","keys":"[enter]"},
+                      {"text":"transaction field","value":"transaction"}
+                    ]
+                    """,
+                """{"userId":"USER_VALUE_NEVER_SENT","transaction":"TX_VALUE_NEVER_SENT"}""");
+
+            Assert.True(result.Success);
+            Assert.Equal(["executed", "executed", "executed"], result.Steps.Select(step => step.Outcome));
+            Assert.Equal(["write_field", "send_keys", "write_field"], result.Steps.Select(step => step.Action));
+            Assert.Equal("test-model", result.Steps[0].Model);
+            Assert.Equal("test-model", result.Steps[2].Model);
+            var finalScreen = await session.GetScreenAsync();
+            Assert.Equal("USER_VAL", finalScreen.Fields[1].TrimmedText);
+            Assert.Equal("TX_VALUE", finalScreen.Fields[4].TrimmedText);
+            Assert.Equal(2, endpoint.RequestCount);
+            Assert.All(endpoint.RequestBodies, body =>
+            {
+                Assert.DoesNotContain("USER_VALUE_NEVER_SENT", body, StringComparison.Ordinal);
+                Assert.DoesNotContain("TX_VALUE_NEVER_SENT", body, StringComparison.Ordinal);
+            });
+            var resultJson = JsonSerializer.Serialize(result);
+            Assert.DoesNotContain("USER_VALUE_NEVER_SENT", resultJson, StringComparison.Ordinal);
+            Assert.DoesNotContain("TX_VALUE_NEVER_SENT", resultJson, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task HostRun_StopsAtTheFirstAbstainedStep()
+    {
+        using var endpoint = DecisionEndpoint.Start("""{"answers":{}}""");
+        using var environment = new DecisionEnvironment(endpoint.Address);
+        var (service, manager, provider) = Create();
+        using (manager)
+        {
+            var session = provider.Sessions["A"];
+            ArrangeSignOnScreen(session);
+
+            var result = await service.HostRunAsync(
+                "A",
+                "Fill the fields",
+                """
+                    [
+                      {"text":"user id field","value":"userId"},
+                      {"text":"password field","value":"password"}
+                    ]
+                    """,
+                """{"userId":"LOCAL1","password":"LOCAL2"}""");
+
+            Assert.False(result.Success);
+            Assert.Equal(["abstained", "not_run"], result.Steps.Select(step => step.Outcome));
+            Assert.Equal(string.Empty, (await session.GetScreenAsync()).Fields[1].TrimmedText);
+            Assert.Equal(1, endpoint.RequestCount);
         }
     }
 
@@ -425,6 +775,123 @@ public class HostTerminalServiceTests
 
             Assert.False(result.Success);
             Assert.Contains("launch_missiles", result.Steps[0].ErrorMessage ?? string.Empty, StringComparison.Ordinal);
+        }
+    }
+
+    private sealed class DecisionEnvironment : IDisposable
+    {
+        private readonly Dictionary<string, string?> _previous = new(StringComparer.Ordinal);
+
+        public DecisionEnvironment(Uri endpoint, string escalation = "none")
+        {
+            Set("HOSTMCP_DECISIONS", "on");
+            Set("HOSTMCP_DECISION_ENDPOINT", endpoint.ToString());
+            Set("HOSTMCP_DECISION_FORMAT", "decisions");
+            Set("HOSTMCP_DECISION_AUTH", "none");
+            Set("HOSTMCP_DECISION_MODEL", "test-model");
+            Set("HOSTMCP_DECISION_ESCALATE", escalation);
+        }
+
+        public void Dispose()
+        {
+            foreach (var (name, value) in _previous)
+            {
+                Environment.SetEnvironmentVariable(name, value);
+            }
+        }
+
+        private void Set(string name, string value)
+        {
+            _previous.TryAdd(name, Environment.GetEnvironmentVariable(name));
+            Environment.SetEnvironmentVariable(name, value);
+        }
+    }
+
+    private sealed class DecisionEndpoint : IDisposable
+    {
+        private readonly HttpListener _listener;
+        private readonly string[] _responseBodies;
+        private readonly Task _serveTask;
+        private readonly List<string> _requestBodies = [];
+        private int _requestCount;
+
+        private DecisionEndpoint(HttpListener listener, Uri address, string[] responseBodies)
+        {
+            _listener = listener;
+            Address = address;
+            _responseBodies = responseBodies;
+            _serveTask = Task.Run(ServeAsync);
+        }
+
+        public Uri Address { get; }
+
+        public int RequestCount => Volatile.Read(ref _requestCount);
+
+        public string? LastRequestBody { get; private set; }
+
+        public IReadOnlyList<string> RequestBodies => _requestBodies.ToArray();
+
+        public static DecisionEndpoint Start(params string[] responseBodies)
+        {
+            using var reservation = new TcpListener(IPAddress.Loopback, 0);
+            reservation.Start();
+            var port = ((IPEndPoint)reservation.LocalEndpoint).Port;
+            reservation.Stop();
+
+            var address = new Uri($"http://127.0.0.1:{port}/");
+            var listener = new HttpListener();
+            listener.Prefixes.Add(address.ToString());
+            listener.Start();
+            return new DecisionEndpoint(listener, address, responseBodies);
+        }
+
+        public void Dispose()
+        {
+            _listener.Close();
+            try
+            {
+                _serveTask.GetAwaiter().GetResult();
+            }
+            catch (HttpListenerException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+
+        private async Task ServeAsync()
+        {
+            while (_listener.IsListening)
+            {
+                HttpListenerContext context;
+                try
+                {
+                    context = await _listener.GetContextAsync();
+                }
+                catch (HttpListenerException) when (!_listener.IsListening)
+                {
+                    return;
+                }
+                catch (ObjectDisposedException)
+                {
+                    return;
+                }
+
+                var requestNumber = Interlocked.Increment(ref _requestCount);
+                using (var reader = new StreamReader(context.Request.InputStream, context.Request.ContentEncoding))
+                {
+                    LastRequestBody = await reader.ReadToEndAsync();
+                    _requestBodies.Add(LastRequestBody);
+                }
+
+                var responseBody = _responseBodies[Math.Min(requestNumber - 1, _responseBodies.Length - 1)];
+                var response = Encoding.UTF8.GetBytes(responseBody);
+                context.Response.ContentType = "application/json";
+                context.Response.ContentLength64 = response.Length;
+                await context.Response.OutputStream.WriteAsync(response);
+                context.Response.Close();
+            }
         }
     }
 }

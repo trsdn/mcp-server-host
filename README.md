@@ -38,7 +38,7 @@ flowchart TB
     end
 
     subgraph server [HostMcp.McpServer]
-        tools[Generated tool classes<br/>16 MCP tools]
+        tools[Generated tool classes<br/>18 MCP tools]
     end
 
     subgraph core [HostMcp.Core]
@@ -75,6 +75,7 @@ flowchart TB
 | `src/HostMcp.Generators.Mcp` | `netstandard2.0` | Roslyn source generator that turns `IHostTerminalService` into MCP tool classes, so the tool surface can never drift from the interface. |
 | `src/HostMcp.McpServer` | `net9.0-windows` | The stdio MCP server executable. |
 | `src/HostMcp.CLI` | `net9.0-windows` | `hostmcp` — a small CLI for probing providers and screens without an MCP client. |
+| `src/HostMcp.CLI.Native` | `net9.0-windows`, NativeAOT | `hostmcp-fast` — fast pipe client for common CLI commands, with managed `hostmcp` fallback. |
 
 The **single source of truth for the tool surface is `IHostTerminalService`**. Every method
 becomes an MCP tool; `[Description]` attributes on methods and parameters become the schema the
@@ -118,6 +119,8 @@ structured `no_provider` error explaining what is missing, instead of crashing.
 | `get_cursor` / `set_cursor` | Cursor position, 1-based. |
 | `transfer_file` | IND$FILE send/receive. **Not implemented yet** — validates arguments and returns a structured error. |
 | `batch` | Runs several steps in one round trip, with readiness waits between them. |
+| `host_choose` | Optional proposal-only field/action selection; never executes the proposal. |
+| `host_run` | Executes a caller-authored multi-screen plan, stopping at the first abstained or failed step. |
 
 Full parameter reference: [docs/TOOLS.md](docs/TOOLS.md).
 
@@ -203,6 +206,47 @@ example):
 | `HOSTMCP_READY_TIMEOUT_SECONDS` | `30` | Timeout for OIA readiness and text waits. |
 | `HOSTMCP_POLL_INTERVAL_MS` | `100` | OIA polling interval. |
 | `HOSTMCP_ROWS` / `HOSTMCP_COLUMNS` | `24` / `80` | Presentation space size assumed by the EHLLAPI provider (it cannot query it). |
+| `HOSTMCP_DECISIONS` | `off` | Set to `on` to enable local decision requests for `choose`, `host_choose`, and `host_run`. |
+| `HOSTMCP_DECISION_ENDPOINT` | Copilot System One | Override the endpoint; cloud endpoints require explicit consent. |
+| `HOSTMCP_DECISION_MODEL` | Format-dependent | Decision model identifier. |
+| `HOSTMCP_DECISION_FORMAT` | `systemone` | Response format: `systemone` or `decisions`. |
+| `HOSTMCP_DECISION_AUTH` | Endpoint-dependent | `gh`, `none`, or `env:VAR`. |
+| `HOSTMCP_DECISION_ESCALATE` | `auto` | Escalation model, `none`, or a model ID. |
+| `HOSTMCP_DECISION_CONFIG` | `%APPDATA%\hostmcp\decision.json` | Override the persisted decision settings file path. |
+
+The CLI can optionally keep its provider and terminal sessions alive between commands with
+`--persistent` or `HOSTMCP_PERSISTENT_CLI=1`. See
+[docs/PERSISTENT_CLI.md](docs/PERSISTENT_CLI.md) for daemon lifecycle, opt-out and limitations.
+The optional `hostmcp-fast` NativeAOT executable forwards eligible calls to that daemon without
+starting the managed runtime. It falls back to the configured managed CLI when no daemon responds
+or a command needs local CLI behavior. `scripts\install-local.ps1 -Version <version>` installs the
+local tools and configures the fallback path; the script is not run automatically.
+
+Use `hostmcp decision status|enable|disable|reset|set [--endpoint ...] [--format ...] [--model ...] [--auth ...] [--escalate ...]`
+to inspect and manage the local opt-in decision configuration. The default file is
+`%APPDATA%\hostmcp\decision.json`; environment variables override persisted values.
+
+The `hostmcp choose <SESSION> --goal ...` command and MCP `host_choose` tool return a proposal
+only; they never execute a host command. For several fields, pass all steps to `choose` once
+(`--steps '["user id field","transaction code field"]'` on the CLI), then run one `batch`;
+execute only steps with outcome `selected` and never guess abstained ones. Steps describe which
+field to use, never values the agent intends to type; keep those values local. The proposal is
+resolved against the screen snapshot before the plan runs. After an Enter/AID key changes the
+screen, read the new screen and call `choose` again. The decision feature is off by default. Field
+content, screen text and hidden fields are not sent to the decision model. Optional
+field-index-to-label maps must contain non-sensitive labels only. Cloud endpoints require explicit
+`--allow-cloud` / `allowCloud` opt-in.
+
+Automatic labels are also opt-in with `choose --auto-labels` or MCP `autoLabels: true`. They are
+derived locally from protected/static text beside each unprotected field, then sent to the decision
+model as prompt text; review that text before enabling the option. Explicit labels take precedence.
+
+`hostmcp run <SESSION>` / MCP `host_run` executes the user's explicit plan. Put field descriptions
+and slot names in `--steps`, actual values only in `--values`; values are supplied to local
+`write_field` calls and never included in decision requests. Key steps use one mnemonic such as
+`[enter]`; after an AID key the next field steps are resolved against the new screen. The run stops
+at the first abstention or failure and returns a final screen summary with no screen text or field
+values. See [docs/TOOLS.md](docs/TOOLS.md) for the JSON shape and examples.
 
 ---
 
@@ -232,6 +276,7 @@ Terminal automation reaches into systems of record. Treat it accordingly.
 
 - [docs/TOOLS.md](docs/TOOLS.md) — every tool, its parameters and its result shape
 - [docs/PLATFORM.md](docs/PLATFORM.md) — x86/x64, provider detection, emulator setup
+- [docs/PERSISTENT_CLI.md](docs/PERSISTENT_CLI.md) — opt-in persistent CLI session manager
 - [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) — project layout, code generation, testing, conventions
 
 ## License

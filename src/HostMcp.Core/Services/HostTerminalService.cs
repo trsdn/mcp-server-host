@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Text.Json;
 using HostMcp.Core.Models;
 using HostMcp.Core.Terminal;
+using LocalDecisions;
 
 namespace HostMcp.Core.Services;
 
@@ -17,6 +18,35 @@ namespace HostMcp.Core.Services;
 public sealed class HostTerminalService : IHostTerminalService
 {
     private const int DefaultTransferTimeoutSeconds = 300;
+    private static readonly string[] DecisionActions =
+    [
+        "get_screen",
+        "read_field",
+        "write_field",
+        "get_text",
+        "set_text",
+        "send_keys",
+        "wait_for_ready",
+        "wait_for_text",
+        "search_text",
+        "get_cursor",
+        "set_cursor",
+    ];
+
+    private static readonly Dictionary<string, string> DecisionActionDescriptions = new(StringComparer.Ordinal)
+    {
+        ["get_screen"] = "read the whole screen",
+        ["read_field"] = "read the current content of one input field",
+        ["write_field"] = "type, enter or fill in a value in an input field (the normal way to type)",
+        ["get_text"] = "read text at a screen position",
+        ["set_text"] = "type at an exact row and column, only when no input field applies",
+        ["send_keys"] = "press keys such as Enter, PF keys or Clear",
+        ["wait_for_ready"] = "wait until the host accepts input",
+        ["wait_for_text"] = "wait until a text appears",
+        ["search_text"] = "find where a text appears on screen",
+        ["get_cursor"] = "read the cursor position",
+        ["set_cursor"] = "move the cursor to a field or position",
+    };
 
     private readonly TerminalSessionManager _manager;
     private readonly ReadySynchronizer _sync;
@@ -349,6 +379,698 @@ public sealed class HostTerminalService : IHostTerminalService
         }
 
         return new BatchResult(results, results.Count, overallSuccess, firstError);
+    }
+
+    /// <inheritdoc />
+    public async Task<object> HostChooseAsync(
+        string session,
+        string goal,
+        string? targetLabelsJson = null,
+        bool allowCloud = false,
+        string[]? steps = null,
+        CancellationToken cancellationToken = default,
+        bool autoLabels = false)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(goal);
+
+        LocalDecision.EnsureEnabled(allowCloud);
+        if (steps is not null)
+        {
+            ValidateDecisionPlanSteps(steps);
+        }
+
+        var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
+        var screen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+        var targets = CreateDecisionTargets(screen, targetLabelsJson, autoLabels);
+
+        if (steps is not null)
+        {
+            return await LocalDecision.ChoosePlanAsync(
+                goal,
+                "terminal field",
+                targets,
+                DecisionActions,
+                steps,
+                allowCloud,
+                actionDescriptions: DecisionActionDescriptions,
+                cancellationToken: cancellationToken).ConfigureAwait(false);
+        }
+
+        return await LocalDecision.ChooseAsync(
+            goal,
+            "terminal field",
+            targets,
+            DecisionActions,
+            allowCloud,
+            actionDescriptions: DecisionActionDescriptions,
+            cancellationToken: cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<HostRunResult> HostRunAsync(
+            string session,
+            string goal,
+            string steps,
+            string values,
+            string? targetLabelsJson = null,
+            bool allowCloud = false,
+            bool autoLabels = false,
+            CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(goal);
+        LocalDecision.EnsureEnabled(allowCloud);
+
+        var parsedSteps = ParseRunSteps(steps);
+        var valueSlots = ParseRunValues(values);
+        foreach (var runStep in parsedSteps.Where(step => step.ValueSlot is not null))
+        {
+            if (!valueSlots.ContainsKey(runStep.ValueSlot!))
+            {
+                throw new ArgumentException($"No value was supplied for slot '{runStep.ValueSlot}'.", nameof(values));
+            }
+        }
+
+        var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
+        var screen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+        var resultSteps = new List<HostRunStepResult>(parsedSteps.Count);
+        var totalDecisionMs = 0L;
+        var totalInputTokens = 0;
+        var totalOutputTokens = 0;
+        var index = 0;
+        var succeeded = true;
+
+        while (index < parsedSteps.Count)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+
+            var segmentEnd = index;
+            while (segmentEnd < parsedSteps.Count)
+            {
+                var candidate = parsedSteps[segmentEnd];
+                if (candidate.Keys is not null && MnemonicParser.Parse(candidate.Keys).Any(key => key.IsAidKey))
+                {
+                    segmentEnd++;
+                    break;
+                }
+
+                segmentEnd++;
+            }
+
+            var fieldIndexes = Enumerable.Range(index, segmentEnd - index)
+                .Where(stepIndex => parsedSteps[stepIndex].Keys is null)
+                .ToArray();
+            var executeFrom = index;
+            while (executeFrom < segmentEnd &&
+                parsedSteps[executeFrom].Keys is { } leadingKeys &&
+                !MnemonicParser.Parse(leadingKeys).Any(key => key.IsAidKey))
+            {
+                var leadingStep = parsedSteps[executeFrom];
+                var execution = Stopwatch.StartNew();
+                try
+                {
+                    _ = await SendKeysAsync(
+                        session,
+                        leadingKeys,
+                        waitForReady: false,
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    execution.Stop();
+                    resultSteps.Add(new HostRunStepResult(
+                        executeFrom + 1,
+                        leadingStep.Text,
+                        "executed",
+                        "send_keys",
+                        null,
+                        null,
+                        0,
+                        0,
+                        0,
+                        execution.ElapsedMilliseconds));
+                    executeFrom++;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    execution.Stop();
+                    resultSteps.Add(new HostRunStepResult(
+                        executeFrom + 1,
+                        leadingStep.Text,
+                        "failed",
+                        "send_keys",
+                        null,
+                        null,
+                        0,
+                        0,
+                        0,
+                        execution.ElapsedMilliseconds,
+                        ex.Message));
+                    AppendNotRunSteps(resultSteps, parsedSteps, executeFrom);
+                    succeeded = false;
+                    break;
+                }
+            }
+
+            if (!succeeded)
+            {
+                break;
+            }
+
+            if (executeFrom > index && fieldIndexes.Length > 0)
+            {
+                screen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            PlanResult? plan = null;
+            var decisionWall = Stopwatch.StartNew();
+            if (fieldIndexes.Length > 0)
+            {
+                try
+                {
+                    var targets = CreateDecisionTargets(screen, targetLabelsJson, autoLabels);
+                    plan = await LocalDecision.ChoosePlanAsync(
+                        goal,
+                        "terminal field",
+                        targets,
+                        ["write_field", "read_field", "set_cursor"],
+                        fieldIndexes.Select(stepIndex => parsedSteps[stepIndex].Text).ToArray(),
+                        allowCloud,
+                        actionDescriptions: new Dictionary<string, string>(StringComparer.Ordinal)
+                        {
+                            ["write_field"] = "type the value stored in this step's local slot into a field",
+                            ["read_field"] = "read one field locally without returning its contents in the run result",
+                            ["set_cursor"] = "move the cursor to a field",
+                        },
+                        cancellationToken: cancellationToken).ConfigureAwait(false);
+                    decisionWall.Stop();
+                    totalDecisionMs += plan.DecisionMs;
+                    totalInputTokens += plan.InputTokens;
+                    totalOutputTokens += plan.OutputTokens;
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    decisionWall.Stop();
+                    totalDecisionMs += decisionWall.ElapsedMilliseconds;
+                    var failedStepIndex = fieldIndexes[0];
+                    resultSteps.Add(new HostRunStepResult(
+                        failedStepIndex + 1,
+                        parsedSteps[failedStepIndex].Text,
+                        "failed",
+                        null,
+                        null,
+                        null,
+                        decisionWall.ElapsedMilliseconds,
+                        0,
+                        0,
+                        0,
+                        ex.Message));
+                    AppendNotRunSteps(resultSteps, parsedSteps, failedStepIndex);
+                    return CreateHostRunResult(false, resultSteps, screen, totalDecisionMs, totalInputTokens, totalOutputTokens);
+                }
+            }
+
+            var fieldResultIndex = 0;
+            for (var stepIndex = executeFrom; stepIndex < segmentEnd; stepIndex++)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var step = parsedSteps[stepIndex];
+                if (step.Keys is not null)
+                {
+                    var execution = Stopwatch.StartNew();
+                    try
+                    {
+                        var aid = MnemonicParser.Parse(step.Keys).Any(key => key.IsAidKey);
+                        _ = await SendKeysAsync(session, step.Keys, waitForReady: aid, cancellationToken: cancellationToken)
+                            .ConfigureAwait(false);
+                        execution.Stop();
+                        resultSteps.Add(new HostRunStepResult(
+                            stepIndex + 1,
+                            step.Text,
+                            "executed",
+                            "send_keys",
+                            null,
+                            null,
+                            0,
+                            0,
+                            0,
+                            execution.ElapsedMilliseconds));
+                        if (aid)
+                        {
+                            screen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+                        }
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        execution.Stop();
+                        resultSteps.Add(new HostRunStepResult(
+                            stepIndex + 1,
+                            step.Text,
+                            "failed",
+                            "send_keys",
+                            null,
+                            null,
+                            0,
+                            0,
+                            0,
+                            execution.ElapsedMilliseconds,
+                            ex.Message));
+                        AppendNotRunSteps(resultSteps, parsedSteps, stepIndex);
+                        succeeded = false;
+                        break;
+                    }
+
+                    continue;
+                }
+
+                var decision = plan!.Steps[fieldResultIndex++];
+                var decisionMs = fieldResultIndex == 1 ? plan.DecisionMs : 0;
+                var inputTokens = fieldResultIndex == 1 ? plan.InputTokens : 0;
+                var outputTokens = fieldResultIndex == 1 ? plan.OutputTokens : 0;
+                if (decision.Outcome != "selected" ||
+                    !int.TryParse(decision.Target, NumberStyles.None, CultureInfo.InvariantCulture, out var fieldIndex))
+                {
+                    resultSteps.Add(new HostRunStepResult(
+                        stepIndex + 1,
+                        step.Text,
+                        "abstained",
+                        decision.Action,
+                        null,
+                        decision.Model,
+                        decisionMs,
+                        inputTokens,
+                        outputTokens,
+                        0));
+                    AppendNotRunSteps(resultSteps, parsedSteps, stepIndex);
+                    succeeded = false;
+                    break;
+                }
+
+                var executionTimer = Stopwatch.StartNew();
+                try
+                {
+                    var field = screen.Fields.FirstOrDefault(candidate => candidate.Index == fieldIndex)
+                        ?? throw new InvalidOperationException($"Selected field {fieldIndex} is no longer visible.");
+                    switch (decision.Action)
+                    {
+                        case "write_field":
+                            _ = await WriteFieldAsync(
+                                session,
+                                valueSlots[step.ValueSlot!],
+                                fieldIndex: fieldIndex,
+                                cancellationToken: cancellationToken)
+                                .ConfigureAwait(false);
+                            break;
+                        case "read_field":
+                            _ = await ReadFieldAsync(session, fieldIndex: fieldIndex, cancellationToken: cancellationToken)
+                                .ConfigureAwait(false);
+                            break;
+                        case "set_cursor":
+                            _ = await SetCursorAsync(session, field.Row, field.Column, cancellationToken).ConfigureAwait(false);
+                            break;
+                        default:
+                            throw new InvalidOperationException($"Unsupported selected action '{decision.Action}'.");
+                    }
+
+                    executionTimer.Stop();
+                    resultSteps.Add(new HostRunStepResult(
+                        stepIndex + 1,
+                        step.Text,
+                        "executed",
+                        decision.Action,
+                        fieldIndex,
+                        decision.Model,
+                        decisionMs,
+                        inputTokens,
+                        outputTokens,
+                        executionTimer.ElapsedMilliseconds));
+                }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    executionTimer.Stop();
+                    resultSteps.Add(new HostRunStepResult(
+                        stepIndex + 1,
+                        step.Text,
+                        "failed",
+                        decision.Action,
+                        fieldIndex,
+                        decision.Model,
+                        decisionMs,
+                        inputTokens,
+                        outputTokens,
+                        executionTimer.ElapsedMilliseconds,
+                        ex.Message));
+                    AppendNotRunSteps(resultSteps, parsedSteps, stepIndex);
+                    succeeded = false;
+                    break;
+                }
+            }
+
+            if (!succeeded)
+            {
+                break;
+            }
+
+            index = segmentEnd;
+        }
+
+        var finalScreen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+        return CreateHostRunResult(succeeded, resultSteps, finalScreen, totalDecisionMs, totalInputTokens, totalOutputTokens);
+    }
+
+    private static HostRunResult CreateHostRunResult(
+        bool success,
+        IReadOnlyList<HostRunStepResult> steps,
+        ScreenModel screen,
+        long decisionMs,
+        int inputTokens,
+        int outputTokens)
+        => new(success, steps, new HostRunScreenSummary(
+            screen.Rows,
+            screen.Columns,
+            screen.Cursor.Row,
+            screen.Cursor.Column,
+            screen.Oia.InputInhibited,
+            [.. screen.Fields.Select(field => new HostRunFieldSummary(
+                    field.Index,
+                    field.Row,
+                    field.Column,
+                    field.Length,
+                    field.IsProtected,
+                    field.IsHidden,
+                    field.IsNumeric))]),
+            decisionMs,
+            inputTokens,
+            outputTokens);
+
+    private static void AppendNotRunSteps(
+        List<HostRunStepResult> results,
+        List<HostRunStep> steps,
+        int completedIndex)
+    {
+        for (var index = completedIndex + 1; index < steps.Count; index++)
+        {
+            results.Add(new HostRunStepResult(
+                index + 1,
+                steps[index].Text,
+                "not_run",
+                null,
+                null,
+                null,
+                0,
+                0,
+                0,
+                0));
+        }
+    }
+
+    private static List<HostRunStep> ParseRunSteps(string json)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Array ||
+                document.RootElement.GetArrayLength() is < 1 or > LocalDecision.MaxPlanSteps)
+            {
+                throw new ArgumentException($"'steps' must be a JSON array with 1-{LocalDecision.MaxPlanSteps} items.", nameof(json));
+            }
+
+            var result = new List<HostRunStep>();
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    throw new ArgumentException("Each run step must be an object.", nameof(json));
+                }
+
+                var text = GetJsonString(item, "text");
+                var valueSlot = GetJsonString(item, "value");
+                var keys = GetJsonString(item, "keys");
+                if (string.IsNullOrWhiteSpace(text) || text.Length > 200 ||
+                    (valueSlot is null) == (keys is null) ||
+                    (valueSlot is not null && (string.IsNullOrWhiteSpace(valueSlot) || valueSlot.Length > 100)) ||
+                    (keys is not null && string.IsNullOrWhiteSpace(keys)))
+                {
+                    throw new ArgumentException(
+                        "Each run step needs 1-200 characters of text and exactly one non-empty 'value' slot name or 'keys' mnemonic.",
+                        nameof(json));
+                }
+
+                if (keys is not null)
+                {
+                    var parsedKeys = MnemonicParser.Parse(keys);
+                    if (parsedKeys.Count != 1 || parsedKeys[0].Kind != KeystrokeKind.Mnemonic)
+                    {
+                        throw new ArgumentException("Run key steps must contain exactly one bracketed mnemonic and no literal text.", nameof(json));
+                    }
+                }
+
+                result.Add(new HostRunStep(text, valueSlot, keys));
+            }
+
+            return result;
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("'steps' must be valid JSON.", nameof(json), ex);
+        }
+    }
+
+    private static Dictionary<string, string> ParseRunValues(string json)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(json);
+        try
+        {
+            var parsed = JsonSerializer.Deserialize<Dictionary<string, string?>>(json);
+            if (parsed is null || parsed.Any(pair => string.IsNullOrWhiteSpace(pair.Key) || pair.Value is null))
+            {
+                throw new ArgumentException("'values' must be a JSON object mapping slot names to strings.", nameof(json));
+            }
+
+            return parsed.ToDictionary(pair => pair.Key, pair => pair.Value!, StringComparer.Ordinal);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("'values' must be valid JSON object data.", nameof(json), ex);
+        }
+    }
+
+    private static string? GetJsonString(JsonElement element, string propertyName)
+    {
+        foreach (var property in element.EnumerateObject())
+        {
+            if (property.Name.Equals(propertyName, StringComparison.OrdinalIgnoreCase))
+            {
+                return property.Value.ValueKind == JsonValueKind.String ? property.Value.GetString() : null;
+            }
+        }
+
+        return null;
+    }
+
+    private static void ValidateDecisionPlanSteps(string[] steps)
+    {
+        if (steps.Length is < 1 or > LocalDecision.MaxPlanSteps ||
+            steps.Any(step => string.IsNullOrWhiteSpace(step) || step.Length > 200))
+        {
+            throw new ArgumentException(
+                $"Use 1-{LocalDecision.MaxPlanSteps} plan steps of 1-200 characters.",
+                nameof(steps));
+        }
+    }
+
+    internal static Dictionary<string, string> CreateDecisionTargets(
+        IReadOnlyList<ScreenField> fields,
+        string? targetLabelsJson)
+    {
+        var visibleFields = fields.Where(field => !field.IsHidden).ToList();
+        var customLabels = ParseTargetLabels(targetLabelsJson, visibleFields);
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        if (customLabels.Count > 0)
+        {
+            foreach (var (id, label) in customLabels)
+            {
+                targets.Add(id, label);
+            }
+
+            return targets;
+        }
+
+        if (visibleFields.Count > 50)
+        {
+            throw new ArgumentException(
+                "The decision helper supports at most 50 targets; provide target_labels_json with a smaller visible-field subset or disable auto_labels.",
+                nameof(targetLabelsJson));
+        }
+
+        foreach (var field in visibleFields)
+        {
+            var id = field.Index.ToString(CultureInfo.InvariantCulture);
+            if (customLabels.TryGetValue(id, out var customLabel))
+            {
+                targets.Add(id, customLabel);
+                continue;
+            }
+
+            targets.Add(
+                id,
+                FieldMetadataLabel(field));
+        }
+
+        return targets;
+    }
+
+    internal static Dictionary<string, string> CreateDecisionTargets(
+        ScreenModel screen,
+        string? targetLabelsJson,
+        bool autoLabels)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        var visibleFields = screen.Fields.Where(field => !field.IsHidden).ToList();
+        var customLabels = ParseTargetLabels(targetLabelsJson, visibleFields);
+        var targets = new Dictionary<string, string>(StringComparer.Ordinal);
+
+        if (customLabels.Count > 0 && !autoLabels)
+        {
+            return customLabels;
+        }
+
+        if (visibleFields.Count > 50)
+        {
+            throw new ArgumentException(
+                "The decision helper supports at most 50 targets; provide target_labels_json with a smaller visible-field subset or disable auto_labels.",
+                nameof(targetLabelsJson));
+        }
+
+        foreach (var field in visibleFields)
+        {
+            var id = field.Index.ToString(CultureInfo.InvariantCulture);
+            if (customLabels.TryGetValue(id, out var customLabel))
+            {
+                targets.Add(id, customLabel);
+                continue;
+            }
+
+            var label = autoLabels && !field.IsProtected ? AutoLabel(screen, field) : null;
+            targets.Add(id, label ?? FieldMetadataLabel(field));
+        }
+
+        return targets;
+    }
+
+    private static string FieldMetadataLabel(ScreenField field)
+    {
+        var id = field.Index.ToString(CultureInfo.InvariantCulture);
+        return string.Create(
+            CultureInfo.InvariantCulture,
+            $"Field {id} at row {field.Row}, column {field.Column}, length {field.Length}, {(field.IsProtected ? "protected" : "unprotected")}, {(field.IsNumeric ? "numeric" : "text")}");
+    }
+
+    private static string? AutoLabel(ScreenModel screen, ScreenField field)
+    {
+        var label = NormalizeAutoLabel(GetProtectedPrefix(screen, field, field.Row));
+        if (label.Length == 0 && field.Row > 1)
+        {
+            label = NormalizeAutoLabel(GetProtectedPrefix(screen, field, field.Row - 1));
+        }
+
+        return label.Length == 0 ? null : label;
+    }
+
+    private static string GetProtectedPrefix(ScreenModel screen, ScreenField target, int sourceRow)
+    {
+        var rowStart = (sourceRow - 1) * screen.Columns;
+        var cutoff = rowStart + target.Column - 1;
+        var rowEnd = rowStart + screen.Columns;
+        var start = rowStart;
+
+        foreach (var field in screen.Fields.Where(field => !field.IsProtected || field.IsHidden))
+        {
+            var fieldStart = ((field.Row - 1) * screen.Columns) + field.Column - 1;
+            var fieldEnd = fieldStart + field.Length;
+            if (fieldStart < cutoff && fieldEnd > rowStart)
+            {
+                if (fieldEnd > cutoff)
+                {
+                    return string.Empty;
+                }
+
+                start = Math.Max(start, fieldEnd);
+            }
+        }
+
+        if (cutoff <= start || cutoff > rowEnd)
+        {
+            return string.Empty;
+        }
+
+        return screen.Buffer[start..cutoff];
+    }
+
+    private static string NormalizeAutoLabel(string? text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        var trimmed = text.Trim().Trim('.', '_', '=', '>', ':', ' ').Trim();
+        return trimmed.Length > 40 ? trimmed[..40].Trim() : trimmed;
+    }
+
+    private static Dictionary<string, string> ParseTargetLabels(
+        string? targetLabelsJson,
+        IReadOnlyList<ScreenField> visibleFields)
+    {
+        if (string.IsNullOrWhiteSpace(targetLabelsJson))
+        {
+            return new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+
+        Dictionary<string, string?>? parsed;
+        try
+        {
+            parsed = JsonSerializer.Deserialize<Dictionary<string, string?>>(targetLabelsJson);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("'target_labels_json' must be a JSON object mapping field indexes to labels.", nameof(targetLabelsJson), ex);
+        }
+
+        if (parsed is null)
+        {
+            throw new ArgumentException("'target_labels_json' must be a JSON object mapping field indexes to labels.", nameof(targetLabelsJson));
+        }
+
+        if (parsed.Count > 50)
+        {
+            throw new ArgumentException("At most 50 target labels can be supplied.", nameof(targetLabelsJson));
+        }
+
+        var validIds = visibleFields
+            .Select(field => field.Index.ToString(CultureInfo.InvariantCulture))
+            .ToHashSet(StringComparer.Ordinal);
+        var labels = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (id, label) in parsed)
+        {
+            if (!validIds.Contains(id))
+            {
+                throw new ArgumentException(
+                    $"Target label key '{id}' does not identify a visible field in the current session.",
+                    nameof(targetLabelsJson));
+            }
+
+            if (string.IsNullOrWhiteSpace(label) || label.Length > 160 || label.Any(char.IsControl))
+            {
+                throw new ArgumentException(
+                    "Target labels must be non-empty, at most 160 characters, single-line, and contain no control characters.",
+                    nameof(targetLabelsJson));
+            }
+
+            labels.Add(id, label);
+        }
+
+        return labels;
     }
 
     private async Task<ToolResult> ExecuteStepAsync(string tool, Dictionary<string, JsonElement> step, CancellationToken cancellationToken)

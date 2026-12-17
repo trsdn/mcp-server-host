@@ -96,13 +96,53 @@ Coverage today:
 | Central OIA polling, timeout, interval | `ReadySynchronizerTests` |
 | In-memory provider semantics | `FakeTerminalProviderTests` |
 | Every tool including `batch` | `HostTerminalServiceTests` |
+| Decision target privacy, auto-label derivation, slot privacy and run orchestration | `HostTerminalServiceTests` |
 | EHLLAPI escape table, provider probing, ProgIDs, function numbers | `ProviderTests`, `EhllapiMnemonicsTests` |
-| Generated tool surface | `GeneratedToolTests` |
+| Generated tool surface, including `host_choose` and `host_run` | `GeneratedToolTests` |
+| CLI `run` value-slot privacy through a loopback decision endpoint | `ProcessBoundaryTests` |
+| Native fast-client argument routing | `GeneratedToolTests` |
 
 ```powershell
 dotnet test HostMcp.sln
 dotnet test tests/HostMcp.Core.Tests --filter FullyQualifiedName~MnemonicParser
 ```
+
+Publish the optional NativeAOT CLI client on Windows with:
+
+```powershell
+dotnet publish src/HostMcp.CLI.Native/HostMcp.CLI.Native.csproj -c Release -r win-x64 -nr:false -p:NuGetAudit=false
+```
+
+The decision path can be exercised without an emulator using the fake provider and a compatible
+loopback endpoint. The built-in endpoint is cloud-hosted; add `--allow-cloud` only when explicitly
+consenting to send the goal, step descriptions, action names and labels there. Actual `run`
+value-slot contents are applied locally and are excluded from decision requests.
+
+```powershell
+$env:HOSTMCP_PROVIDER = "fake"
+$env:HOSTMCP_DECISIONS = "on"
+dotnet run --project src/HostMcp.CLI -- choose A --goal "find the account field" --provider fake --json
+```
+
+Use `hostmcp decision status|enable|disable|reset|set` to inspect or manage the persisted
+`%APPDATA%\hostmcp\decision.json` configuration. Environment variables still override its values.
+
+Automatic labels are opt-in (`choose --auto-labels` / MCP `autoLabels: true`): they are derived
+locally from static/protected screen text next to an unprotected field, then sent as prompt labels.
+Explicit field labels win. Keep this option disabled unless the derived text is safe to send.
+
+`choose` and MCP `host_choose` only return proposals; they do not execute the selected command.
+For several fields, pass all steps to choose once, then run one batch; execute only steps with
+outcome `selected` and never guess abstained ones. Steps describe fields, never values the agent
+intends to type. Plans use the screen snapshot from before the plan runs; after an Enter/AID key
+changes the screen, read it and call choose again. Keep goals and optional field labels free of
+credentials and sensitive values.
+
+`hostmcp run` / MCP `host_run` accepts a JSON array of field-description/value-slot steps and
+single-mnemonic key steps, plus a JSON object of actual values. It executes explicit steps locally,
+resolves all field steps on a screen in one model call, and resolves remaining steps against a new
+screen after an AID key. It stops on the first abstention or failure. Its final summary contains no
+screen text or field values.
 
 ## Manual verification against a real emulator
 

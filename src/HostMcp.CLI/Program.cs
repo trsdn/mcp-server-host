@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Text.Json;
 using HostMcp.ComInterop;
 using HostMcp.Core.Services;
+using LocalDecisions;
 using Spectre.Console;
 using Spectre.Console.Cli;
 
@@ -65,6 +66,14 @@ public static class Program
                 .WithDescription("Transfers a file between workstation and host via IND$FILE.");
             config.AddCommand<BatchCommand>("batch")
                 .WithDescription("Executes several host terminal steps sequentially from JSON.");
+            config.AddCommand<ChooseCommand>("choose")
+                .WithDescription("Proposes a terminal field/command or multi-step plan for a goal; never executes it.");
+            config.AddCommand<ChooseCommand.RunCommand>("run")
+                .WithDescription("Executes a caller-authored multi-screen plan, stopping at the first abstained or failed step.");
+            config.AddCommand<DecisionCommand>("decision")
+                .WithDescription("Shows or updates local decision configuration.");
+            config.AddCommand<DaemonCommand>("daemon")
+                .WithDescription("Runs or stops the opt-in persistent local terminal session manager.");
         });
 
         return app.Run(args);
@@ -90,6 +99,16 @@ public class HostSettings : CommandSettings
     [CommandOption("--json")]
     [Description("Print the raw tool JSON result.")]
     public bool Json { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether to reuse the persistent local session manager.</summary>
+    [CommandOption("--persistent")]
+    [Description("Reuse a per-user local terminal session manager across CLI invocations.")]
+    public bool Persistent { get; set; }
+
+    /// <summary>Gets or sets a value indicating whether to disable persistent session-manager reuse.</summary>
+    [CommandOption("--no-persistent")]
+    [Description("Use an in-process session manager even when persistent CLI mode is enabled by environment.")]
+    public bool NoPersistent { get; set; }
 }
 
 /// <summary>Settings for commands that address a session.</summary>
@@ -107,7 +126,7 @@ public static class CommandSupport
     /// <summary>Creates the terminal service using the CLI provider override.</summary>
     /// <param name="settings">Command settings.</param>
     /// <returns>The service and its session manager.</returns>
-    public static (IHostTerminalService Service, TerminalSessionManager Manager) Create(HostSettings settings)
+    public static (IHostTerminalService Service, IDisposable Manager) Create(HostSettings settings)
     {
         ArgumentNullException.ThrowIfNull(settings);
 
@@ -115,6 +134,15 @@ public static class CommandSupport
         if (!string.IsNullOrWhiteSpace(settings.Provider))
         {
             options.Provider = settings.Provider;
+        }
+
+        var persistentByEnvironment = string.Equals(
+            Environment.GetEnvironmentVariable("HOSTMCP_PERSISTENT_CLI"),
+            "1",
+            StringComparison.OrdinalIgnoreCase);
+        if (!settings.NoPersistent && (settings.Persistent || persistentByEnvironment))
+        {
+            return PersistentSessionManager.Connect(options);
         }
 
         return HostTerminalFactory.Create(options);
@@ -133,6 +161,101 @@ public static class CommandSupport
         AnsiConsole.MarkupLineInterpolated($"[red]{message ?? "unknown error"}[/]");
         return 1;
     }
+
+}
+
+/// <summary>Starts or stops the persistent local session manager.</summary>
+public sealed class DaemonCommand : AsyncCommand<DaemonCommand.Settings>
+{
+    /// <summary>Settings for the daemon command.</summary>
+    public sealed class Settings : HostSettings
+    {
+        /// <summary>Gets or sets a value indicating whether to stop the daemon.</summary>
+        [CommandOption("--stop")]
+        [Description("Stops the matching per-user session manager daemon, if running.")]
+        public bool Stop { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var options = HostTerminalFactory.CreateOptions();
+        if (!string.IsNullOrWhiteSpace(settings.Provider))
+        {
+            options.Provider = settings.Provider;
+        }
+
+        if (settings.Stop)
+        {
+            var stopped = await PersistentSessionManager.StopAsync(options, cancellationToken).ConfigureAwait(false);
+            Console.WriteLine(stopped ? "Persistent session manager stopped." : "No persistent session manager was running.");
+            return 0;
+        }
+
+        await PersistentSessionManager.RunDaemonAsync(options, cancellationToken).ConfigureAwait(false);
+        return 0;
+    }
+}
+
+/// <summary>Shows or updates the local decision configuration.</summary>
+public sealed class DecisionCommand : Command<DecisionCommand.Settings>
+{
+    /// <summary>Settings for decision configuration.</summary>
+    public sealed class Settings : CommandSettings
+    {
+        /// <summary>Gets or sets the decision subcommand.</summary>
+        [CommandArgument(0, "<ACTION>")]
+        [Description("One of status, enable, disable, reset, or set.")]
+        public string Action { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets the decision endpoint.</summary>
+        [CommandOption("--endpoint <ENDPOINT>")]
+        [Description("Decision endpoint URL. Use HTTPS or loopback HTTP.")]
+        public string? Endpoint { get; set; }
+
+        /// <summary>Gets or sets the endpoint format.</summary>
+        [CommandOption("--format <FORMAT>")]
+        [Description("Decision response format: systemone or decisions.")]
+        public string? Format { get; set; }
+
+        /// <summary>Gets or sets the model identifier.</summary>
+        [CommandOption("--model <MODEL>")]
+        [Description("Decision model identifier.")]
+        public string? Model { get; set; }
+
+        /// <summary>Gets or sets the authentication mode.</summary>
+        [CommandOption("--auth <AUTH>")]
+        [Description("Authentication mode: gh, none, or env:VARIABLE.")]
+        public string? Auth { get; set; }
+
+        /// <summary>Gets or sets the escalation model.</summary>
+        [CommandOption("--escalate <MODEL|none>")]
+        [Description("Escalation model, auto, or none.")]
+        public string? Escalate { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override int Execute(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var action = settings.Action.ToLowerInvariant();
+        var hasOptions = settings.Endpoint is not null || settings.Format is not null ||
+            settings.Model is not null || settings.Auth is not null || settings.Escalate is not null;
+        object result = action switch
+        {
+            "status" when !hasOptions => LocalDecision.Status(),
+            "enable" when !hasOptions => LocalDecision.SetEnabled(true),
+            "disable" when !hasOptions => LocalDecision.SetEnabled(false),
+            "reset" when !hasOptions => LocalDecision.Reset(),
+            "set" => LocalDecision.Configure(settings.Endpoint, settings.Format, settings.Model, settings.Auth, settings.Escalate),
+            "status" or "enable" or "disable" or "reset" =>
+                throw new ArgumentException($"The decision '{action}' action does not accept configuration options."),
+            _ => throw new ArgumentException("Use decision status|enable|disable|reset|set."),
+        };
+        CommandSupport.WriteJson(result);
+        return 0;
+    }
 }
 
 /// <summary>Probes the registered providers.</summary>
@@ -143,7 +266,13 @@ public sealed class ProvidersCommand : AsyncCommand<HostSettings>
     {
         ArgumentNullException.ThrowIfNull(settings);
 
-        var (_, manager) = CommandSupport.Create(settings);
+        var options = HostTerminalFactory.CreateOptions();
+        if (!string.IsNullOrWhiteSpace(settings.Provider))
+        {
+            options.Provider = settings.Provider;
+        }
+
+        var (_, manager) = HostTerminalFactory.Create(options);
         using (manager)
         {
             var items = new List<object>();
@@ -265,7 +394,7 @@ public sealed class SendCommand : AsyncCommand<SendCommand.Settings>
     {
         /// <summary>Gets or sets the keystroke sequence.</summary>
         [CommandArgument(1, "<KEYS>")]
-        [Description("Keystroke sequence, for example 'USER01[tab]SECRET[enter]'.")]
+        [Description("Keystroke sequence, for example 'USER01[[tab]]SECRET[[enter]]'.")]
         public string Keys { get; set; } = string.Empty;
 
         /// <summary>Gets or sets the readiness wait timeout in seconds.</summary>
@@ -855,6 +984,220 @@ public sealed class BatchCommand : AsyncCommand<BatchCommand.Settings>
 
             CommandSupport.WriteJson(result);
             return result.Success ? 0 : 1;
+        }
+    }
+}
+
+/// <summary>Proposes a field and supported host command without executing it.</summary>
+public sealed class ChooseCommand : AsyncCommand<ChooseCommand.Settings>
+{
+    /// <summary>Settings for choose.</summary>
+    public sealed class Settings : SessionSettings
+    {
+        /// <summary>Gets or sets the user's goal.</summary>
+        [CommandOption("--goal <GOAL>")]
+        [Description("Goal to make a field/action proposal for. Do not include credentials or other secrets.")]
+        public string Goal { get; set; } = string.Empty;
+
+        /// <summary>Gets or sets optional JSON field-index to label mappings.</summary>
+        [CommandOption("--target-labels <JSON>")]
+        [Description("Optional JSON object mapping visible field indexes to non-sensitive labels.")]
+        public string? TargetLabelsJson { get; set; }
+
+        /// <summary>Gets or sets a value indicating whether to permit a configured cloud decision endpoint.</summary>
+        [CommandOption("--allow-cloud")]
+        [Description("Explicitly permit a configured cloud decision endpoint. Default false.")]
+        public bool AllowCloud { get; set; }
+
+        /// <summary>Gets or sets the optional JSON array of plan steps.</summary>
+        [CommandOption("--steps <JSON>")]
+        [Description("Optional JSON array of 1-10 field descriptions (1-200 characters each). Describe which field each step refers to; never include values to type.")]
+        public string? StepsJson { get; set; }
+
+        /// <summary>Gets or sets whether to derive target labels from protected screen text.</summary>
+        [CommandOption("--auto-labels")]
+        [Description("Derive labels locally from protected screen text. These prompt labels are sent to the model. Default false.")]
+        public bool AutoLabels { get; set; }
+    }
+
+    /// <inheritdoc />
+    public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(settings);
+        var steps = ParsePlanSteps(settings.StepsJson);
+
+        var (service, manager) = CommandSupport.Create(settings);
+        using (manager)
+        {
+            var result = await service
+                .HostChooseAsync(settings.Session, settings.Goal, settings.TargetLabelsJson, settings.AllowCloud, steps, cancellationToken, settings.AutoLabels)
+                .ConfigureAwait(false);
+
+            if (settings.Json)
+            {
+                CommandSupport.WriteJson(result);
+                return 0;
+            }
+
+            if (result is PlanResult plan)
+            {
+                Console.WriteLine($"Outcome: {plan.Outcome}");
+                foreach (var step in plan.Steps)
+                {
+                    Console.WriteLine($"Step {step.Step}: {step.Text}");
+                    Console.WriteLine($"  Outcome: {step.Outcome}");
+                    Console.WriteLine($"  Target: {step.Target ?? "(none)"}");
+                    Console.WriteLine($"  Action: {step.Action ?? "(none)"}");
+                    Console.WriteLine($"  Target confidence: {step.TargetConfidence?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}");
+                    Console.WriteLine($"  Action confidence: {step.ActionConfidence?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}");
+                    Console.WriteLine($"  Model: {step.Model ?? plan.Model}");
+                }
+
+                Console.WriteLine($"Model: {plan.Model}");
+                Console.WriteLine($"Decision time: {plan.DecisionMs.ToString(CultureInfo.InvariantCulture)} ms");
+                Console.WriteLine($"Escalations: {plan.Escalations.ToString(CultureInfo.InvariantCulture)}");
+                Console.WriteLine($"Input tokens: {plan.InputTokens.ToString(CultureInfo.InvariantCulture)}");
+                Console.WriteLine($"Output tokens: {plan.OutputTokens.ToString(CultureInfo.InvariantCulture)}");
+            }
+            else if (result is DecisionResult decision)
+            {
+                Console.WriteLine($"Outcome: {decision.Outcome}");
+                Console.WriteLine($"Target: {decision.Target ?? "(none)"}");
+                Console.WriteLine($"Action: {decision.Action ?? "(none)"}");
+                Console.WriteLine($"Target confidence: {decision.TargetConfidence?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}");
+                Console.WriteLine($"Action confidence: {decision.ActionConfidence?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}");
+                Console.WriteLine($"Model: {decision.Model}");
+                Console.WriteLine($"Decision time: {decision.DecisionMs.ToString(CultureInfo.InvariantCulture)} ms");
+                Console.WriteLine($"Escalated: {decision.Escalated}");
+                Console.WriteLine($"Input tokens: {decision.InputTokens.ToString(CultureInfo.InvariantCulture)}");
+                Console.WriteLine($"Output tokens: {decision.OutputTokens.ToString(CultureInfo.InvariantCulture)}");
+            }
+            else
+            {
+                throw new InvalidOperationException("The choose command returned an unsupported result type.");
+            }
+
+            Console.WriteLine("Proposal only; no host command was executed.");
+            return 0;
+        }
+    }
+
+    /// <summary>Executes a caller-authored multi-screen plan.</summary>
+    public sealed class RunCommand : AsyncCommand<RunCommand.Settings>
+    {
+        /// <summary>Settings for run.</summary>
+        public sealed class Settings : SessionSettings
+        {
+            /// <summary>Gets or sets the user's goal.</summary>
+            [CommandOption("--goal <GOAL>")]
+            [Description("Goal for the plan. Do not include credentials or secrets.")]
+            public string Goal { get; set; } = string.Empty;
+
+            /// <summary>Gets or sets the JSON plan.</summary>
+            [CommandOption("--steps <JSON>")]
+            [Description("JSON array of field steps {\"text\":\"description\",\"value\":\"slot\"} and key steps {\"text\":\"description\",\"keys\":\"[[enter]]\"}.")]
+            public string Steps { get; set; } = string.Empty;
+
+            /// <summary>Gets or sets the JSON value slots.</summary>
+            [CommandOption("--values <JSON>")]
+            [Description("JSON object mapping slot names to actual text. Values are used locally and never sent to the model.")]
+            public string Values { get; set; } = string.Empty;
+
+            /// <summary>Gets or sets optional target labels.</summary>
+            [CommandOption("--target-labels <JSON>")]
+            [Description("Optional JSON object mapping visible field indexes to non-sensitive labels.")]
+            public string? TargetLabelsJson { get; set; }
+
+            /// <summary>Gets or sets whether to derive labels from protected screen text.</summary>
+            [CommandOption("--auto-labels")]
+            [Description("Derive labels locally from protected screen text. These prompt labels are sent to the model. Default false.")]
+            public bool AutoLabels { get; set; }
+
+            /// <summary>Gets or sets whether a configured cloud decision endpoint is permitted.</summary>
+            [CommandOption("--allow-cloud")]
+            [Description("Explicitly permit a configured cloud decision endpoint. Default false.")]
+            public bool AllowCloud { get; set; }
+        }
+
+        /// <inheritdoc />
+        public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
+        {
+            ArgumentNullException.ThrowIfNull(settings);
+            var (service, manager) = CommandSupport.Create(settings);
+            using (manager)
+            {
+                var result = await service.HostRunAsync(
+                    settings.Session,
+                    settings.Goal,
+                    settings.Steps,
+                    settings.Values,
+                    settings.TargetLabelsJson,
+                    settings.AllowCloud,
+                    settings.AutoLabels,
+                    cancellationToken).ConfigureAwait(false);
+
+                if (settings.Json)
+                {
+                    CommandSupport.WriteJson(result);
+                    return result.Success ? 0 : 1;
+                }
+
+                Console.WriteLine($"Success: {result.Success}");
+                foreach (var step in result.Steps)
+                {
+                    Console.WriteLine($"Step {step.Step}: {step.Text}");
+                    Console.WriteLine($"  Outcome: {step.Outcome}");
+                    Console.WriteLine($"  Action: {step.Action ?? "(none)"}");
+                    Console.WriteLine($"  Field index: {step.FieldIndex?.ToString(CultureInfo.InvariantCulture) ?? "(none)"}");
+                    Console.WriteLine($"  Model: {step.Model ?? "(none)"}");
+                    Console.WriteLine($"  Decision time: {step.DecisionMs.ToString(CultureInfo.InvariantCulture)} ms");
+                    Console.WriteLine($"  Tokens: {step.InputTokens.ToString(CultureInfo.InvariantCulture)} in / {step.OutputTokens.ToString(CultureInfo.InvariantCulture)} out");
+                    Console.WriteLine($"  Execution time: {step.ExecutionMs.ToString(CultureInfo.InvariantCulture)} ms");
+                    if (step.ErrorMessage is not null)
+                    {
+                        Console.WriteLine($"  Error: {step.ErrorMessage}");
+                    }
+                }
+
+                Console.WriteLine($"Final screen: {result.FinalScreen.Rows}x{result.FinalScreen.Columns}, {result.FinalScreen.Fields.Count} fields; no field values included.");
+                Console.WriteLine($"Decision time: {result.DecisionMs.ToString(CultureInfo.InvariantCulture)} ms");
+                Console.WriteLine($"Tokens: {result.InputTokens.ToString(CultureInfo.InvariantCulture)} in / {result.OutputTokens.ToString(CultureInfo.InvariantCulture)} out");
+                return result.Success ? 0 : 1;
+            }
+        }
+    }
+
+    private static string[]? ParsePlanSteps(string? json)
+    {
+        if (json is null)
+        {
+            return null;
+        }
+
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                throw new ArgumentException("--steps must be a JSON array of strings.", nameof(json));
+            }
+
+            var steps = new List<string>();
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    throw new ArgumentException("--steps must be a JSON array of strings.", nameof(json));
+                }
+
+                steps.Add(item.GetString()!);
+            }
+
+            return steps.ToArray();
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException("--steps must be a valid JSON array of strings.", nameof(json), ex);
         }
     }
 }

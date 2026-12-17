@@ -68,8 +68,9 @@
 
     The Roslyn source generator is excluded: analyzers are loaded into the compiler process,
     which is 64-bit, so an x86 analyzer assembly fails to load (CS8034).
+    The NativeAOT launcher selects its own RID at publish time and is not part of PCOMM bitness selection.
   -->
-  <PropertyGroup Condition="'$(HostMcpPlatform)' != '' AND '$(MSBuildProjectName)' != 'HostMcp.Generators.Mcp'">
+  <PropertyGroup Condition="'$(HostMcpPlatform)' != '' AND '$(MSBuildProjectName)' != 'HostMcp.Generators.Mcp' AND '$(MSBuildProjectName)' != 'HostMcp.CLI.Native'">
     <PlatformTarget>$(HostMcpPlatform)</PlatformTarget>
     <RuntimeIdentifier>win-$(HostMcpPlatform)</RuntimeIdentifier>
     <SelfContained>false</SelfContained>

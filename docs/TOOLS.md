@@ -150,6 +150,111 @@ Returns `{ session, row, column, success }`.
 
 ---
 
+## `host_choose` — proposal only
+
+Returns an advisory proposal for a visible field and one of the supported host commands. It
+**never executes** the proposed action. The decision feature is disabled unless
+`HOSTMCP_DECISIONS=on`; configured cloud endpoints additionally require `allowCloud: true`.
+For several fields, pass all steps to `host_choose` once, then run one `batch`; execute only steps
+with outcome `selected` and never guess abstained ones. Steps describe fields, never values the
+agent intends to type. Every step is resolved against the same screen snapshot from before the plan
+runs. After an Enter/AID key changes the screen, read the new screen and call `host_choose` again.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `session` | string | — | Emulator short name. |
+| `goal` | string | — | Goal for the proposal. Do not include credentials or secrets. |
+| `targetLabelsJson` | string? | — | Optional JSON object mapping up to 50 visible field indexes to non-sensitive labels, e.g. `{"0":"account search"}`. When supplied, it defines the candidate subset. |
+| `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud decision endpoint. |
+| `steps` | string[]? | — | Optional 1-10 field-description steps (1-200 characters each), resolved in one decision call. Never include field values to type. |
+| `autoLabels` | bool | `false` | Derive each unprotected field's label locally from the protected/static text immediately to its left on the same row (falling back to the row above), trimming fill punctuation and limiting it to 40 characters. These derived prompt labels are sent to the model. |
+
+The model receives the goal, the target IDs and labels, and supported command names only. By
+default, targets are described using field position and attributes; screen text and field values
+are not used. Hidden fields are omitted. Caller-provided labels must be labels, never field values,
+passwords, or other sensitive data. When `autoLabels` is enabled, the derived text is sent as
+prompt labels; inspect the screen first and only enable it when that protected/static text is safe
+to send. Explicit `targetLabelsJson` entries override automatically derived labels. Auto-labeling
+is off by default.
+
+Supported action proposals are `get_screen`, `read_field`, `write_field`, `get_text`, `set_text`,
+`send_keys`, `wait_for_ready`, `wait_for_text`, `search_text`, `get_cursor` and `set_cursor`.
+These are names of implemented tools; returning one is not an invocation.
+
+Returns `{ outcome, target, action, target_confidence, action_confidence, model, decision_ms, escalated, input_tokens, output_tokens }`.
+The outcome is `selected` or `abstained`. A selected target is a field index string.
+
+When `steps` is supplied, returns
+`{ outcome, steps: [{ step, text, outcome, target, action, target_confidence, action_confidence, model }], model, decision_ms, escalations, input_tokens, output_tokens }`.
+The plan outcome is `selected`, `partial`, or `abstained`; each step outcome is `selected` or
+`abstained`. The `target` is the resolved field index string and is null for an abstained step.
+Use only selected entries when constructing a batch; do not infer targets or actions for abstained
+entries. Each entry describes the screen before the plan runs, not a later screen resulting from an
+Enter/AID key.
+
+### `host_run` — execute a caller-authored plan
+
+`host_run` executes the user's explicit plan, stopping at the first abstained or failed step. Field
+steps on one screen are resolved together in one decision call. An AID key is sent and waits for
+host readiness; later field steps are then resolved against the newly returned screen. Key steps
+are explicit and do not call the model. The only model-selected field actions are `write_field`,
+`read_field` and `set_cursor`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `session` | string | — | Emulator short name. |
+| `goal` | string | — | Goal; do not include credentials or secrets. |
+| `steps` | string | — | JSON array (1-10 items). A field step is `{"text":"describe the field","value":"slotName"}`. A key step is `{"text":"describe the key press","keys":"[enter]"}`. `keys` must be exactly one bracketed mnemonic; key steps never invoke the model. |
+| `values` | string | — | JSON object mapping slot names to actual text, e.g. `{"userId":"<local value>"}`. Values are used only for local `write_field` calls and are never included in decision requests. |
+| `targetLabelsJson` | string? | — | Optional field-index-to-non-sensitive-label map. |
+| `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud endpoint. |
+| `autoLabels` | bool | `false` | Derive prompt labels from protected/static screen text locally; those labels are sent to the model. |
+
+Example CLI invocation (keep the placeholders local and do not put their actual contents in
+`goal`, `text`, or `targetLabelsJson`):
+
+```powershell
+hostmcp run A --goal "complete the requested sign-on" `
+  --steps '[{"text":"user id field","value":"userId"},{"text":"submit sign-on","keys":"[enter]"},{"text":"transaction field","value":"transaction"}]' `
+  --values '{"userId":"<local user id>","transaction":"<local transaction>"}' `
+  --allow-cloud
+```
+
+The result reports per-step outcome, selected action/field, model, decision and execution timing,
+and token counts. Decision timing and token counts are attached once to the first field step in
+each decision call and also summarized at the top level. The final screen summary includes only
+dimensions, cursor/OIA state, and field positions/attributes; it omits screen text and field values.
+No action is guessed after an abstention or failure; later steps are marked `not_run`.
+
+### CLI decision configuration
+
+Decision settings are opt-in and stored at `%APPDATA%\hostmcp\decision.json` by default. The
+`hostmcp decision` command is local CLI configuration only:
+
+```powershell
+hostmcp decision status
+hostmcp decision enable
+hostmcp decision set --endpoint http://127.0.0.1:8080/x --format decisions --model test-model --auth none --escalate none
+hostmcp decision disable
+hostmcp decision reset
+```
+
+Each command prints the effective configuration as JSON. Environment variables override persisted
+values. `HOSTMCP_DECISION_CONFIG` changes the config file path.
+
+Decision configuration:
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `HOSTMCP_DECISIONS` | off | Set to `on` to enable local decision requests. |
+| `HOSTMCP_DECISION_ENDPOINT` | Copilot System One | Override the decision endpoint. Non-loopback endpoints require explicit cloud consent. |
+| `HOSTMCP_DECISION_MODEL` | Format-dependent | Model identifier; defaults are supplied by the selected format. |
+| `HOSTMCP_DECISION_FORMAT` | `systemone` | Response format: `systemone` or `decisions`. |
+| `HOSTMCP_DECISION_AUTH` | Endpoint-dependent | Authentication mode: `gh`, `none`, or `env:VAR`. |
+| `HOSTMCP_DECISION_ESCALATE` | `auto` | Escalation model, `none`, or a model ID; loopback endpoints do not implicitly escalate. |
+
+---
+
 ## Writing
 
 Writing tools **do not submit the screen**. Use `send_keys` with an AID mnemonic
