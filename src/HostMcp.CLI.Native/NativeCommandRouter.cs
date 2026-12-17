@@ -9,7 +9,8 @@ internal sealed record NativeRoutedCommand(
     string Method,
     byte[] ArgumentsJson,
     bool Json,
-    string? ProviderOverride);
+    string? ProviderOverride,
+    bool? StdinBatchStopOnError = null);
 
 internal static class NativeCommandRouter
 {
@@ -312,19 +313,32 @@ internal static class NativeCommandRouter
                 ];
                 break;
             case "batch":
-                var steps = positional.Count == 1
-                    ? positional[0]
-                    : positional.Count == 0 && options.TryGetValue("input", out var input) && input != "-"
-                        ? ReadInputFile(input)
-                        : null;
-                if (steps is null)
+                if (positional.Count > 1)
                 {
                     return false;
                 }
 
-                method = "BatchAsync";
-                values = [Value.String(steps), Value.BooleanValue(!flags.Contains("continue-on-error"))];
-                break;
+                var stopOnError = !flags.Contains("continue-on-error");
+                var steps = positional.SingleOrDefault();
+                if (string.IsNullOrWhiteSpace(steps))
+                {
+                    var input = options.GetValueOrDefault("input");
+                    if (string.IsNullOrWhiteSpace(input) || input == "-")
+                    {
+                        // The managed fallback must inherit untouched stdin if the daemon is unavailable.
+                        route = new NativeRoutedCommand(command, "BatchAsync", [], json, provider, stopOnError);
+                        return true;
+                    }
+
+                    steps = ReadInputFile(input);
+                    if (steps is null)
+                    {
+                        return false;
+                    }
+                }
+
+                route = new NativeRoutedCommand(command, "BatchAsync", SerializeBatchArguments(steps, stopOnError), json, provider);
+                return true;
             case "choose":
                 // Text output stays with the managed CLI; the fast path renders JSON only.
                 if (!json || positional.Count != 1 || !options.TryGetValue("goal", out var chooseGoal))
@@ -447,6 +461,9 @@ internal static class NativeCommandRouter
         return true;
     }
 
+    public static byte[] SerializeBatchArguments(string steps, bool stopOnError)
+        => SerializeArguments([Value.String(steps), Value.BooleanValue(stopOnError)]);
+
     public static int RenderResult(NativeRoutedCommand route, JsonElement result, TextWriter output, TextWriter error)
     {
         if (result.ValueKind != JsonValueKind.Object)
@@ -455,8 +472,15 @@ internal static class NativeCommandRouter
             return 1;
         }
 
-        if (TryGetProperty(result, "success", out var success) &&
-            success.ValueKind == JsonValueKind.False)
+        var failed = TryGetProperty(result, "success", out var success) && success.ValueKind == JsonValueKind.False;
+        if (route.Command == "batch")
+        {
+            // The managed proxy reserializes the batch and step DTOs, but each step result stays a JsonElement.
+            output.WriteLine(JsonOutput.WithoutNulls(result, preserveNullsIn: "result"));
+            return failed ? 1 : 0;
+        }
+
+        if (failed)
         {
             var message = TryGetProperty(result, "error_message", out var errorMessage) && errorMessage.ValueKind == JsonValueKind.String
                 ? errorMessage.GetString()
@@ -474,7 +498,7 @@ internal static class NativeCommandRouter
             return route.Command == "run-steps" && !completed ? 1 : 0;
         }
 
-        if (route.Json || route.Command == "batch")
+        if (route.Json)
         {
             output.WriteLine(result.GetRawText());
             return 0;

@@ -5,17 +5,16 @@ using System.Text.Json;
 namespace HostMcp.CLI;
 
 /// <summary>
-/// Renders decision results identically in the managed CLI and the NativeAOT fast client: compact JSON
-/// with null-valued properties removed, whatever serializer options produced the input.
+/// Shared output formatting for the managed CLI and the NativeAOT fast client.
 /// </summary>
 internal static class JsonOutput
 {
-    public static string WithoutNulls(JsonElement element)
+    public static string WithoutNulls(JsonElement element, string? preserveNullsIn = null)
     {
         var buffer = new ArrayBufferWriter<byte>();
         using (var writer = new Utf8JsonWriter(buffer))
         {
-            Write(writer, element);
+            Write(writer, element, preserveNullsIn);
         }
 
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
@@ -25,6 +24,13 @@ internal static class JsonOutput
     {
         using var document = JsonDocument.Parse(json);
         return WithoutNulls(document.RootElement);
+    }
+
+    public static int WriteBatchError(TextWriter output, string? message)
+    {
+        // Preserve Spectre's stdout and exit code without its terminal-width-dependent line wrapping.
+        output.WriteLine($"Error: {message}");
+        return -1;
     }
 
     /// <summary>Joins <c>--step</c> texts and the items of a steps JSON array into one compact JSON array.</summary>
@@ -73,7 +79,7 @@ internal static class JsonOutput
         return Encoding.UTF8.GetString(buffer.WrittenSpan);
     }
 
-    private static void Write(Utf8JsonWriter writer, JsonElement element)
+    private static void Write(Utf8JsonWriter writer, JsonElement element, string? preserveNullsIn)
     {
         switch (element.ValueKind)
         {
@@ -87,7 +93,14 @@ internal static class JsonOutput
                     }
 
                     writer.WritePropertyName(property.Name);
-                    Write(writer, property.Value);
+                    if (preserveNullsIn is not null && property.NameEquals(preserveNullsIn))
+                    {
+                        property.Value.WriteTo(writer);
+                    }
+                    else
+                    {
+                        Write(writer, property.Value, preserveNullsIn);
+                    }
                 }
 
                 writer.WriteEndObject();
@@ -96,7 +109,7 @@ internal static class JsonOutput
                 writer.WriteStartArray();
                 foreach (var item in element.EnumerateArray())
                 {
-                    Write(writer, item);
+                    Write(writer, item, preserveNullsIn);
                 }
 
                 writer.WriteEndArray();

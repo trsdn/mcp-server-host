@@ -220,7 +220,7 @@ The CLI can optionally keep its provider and terminal sessions alive between com
 `--persistent` or `HOSTMCP_PERSISTENT_CLI=1`. See
 [docs/PERSISTENT_CLI.md](docs/PERSISTENT_CLI.md) for daemon lifecycle, opt-out and limitations.
 The optional `hostmcp-fast` NativeAOT executable forwards eligible calls to that daemon without
-starting the managed runtime, including `choose --json`, `run-steps` and `verify`, and accepts the
+starting the managed runtime, including `choose --json`, `run-steps`, `verify` and stdin or file `batch`, and accepts the
 same global `-q`/`--quiet` flag as `hostmcp`. It falls back to the configured managed CLI when no daemon responds
 or a command needs local CLI behavior. `scripts\install-local.ps1 -Version <version>` installs the
 local tools and configures the fallback path; the script is not run automatically.

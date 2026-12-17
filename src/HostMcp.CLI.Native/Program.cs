@@ -16,22 +16,8 @@ internal static class Program
                 "native-client.txt");
 
     public static async Task<int> Main(string[] args)
-    {
-        var routeAvailable = NativeCommandRouter.TryRoute(args, out var route);
-        if (routeAvailable && route is not null)
-        {
-            var pipe = await TryConnectAsync(route.ProviderOverride).ConfigureAwait(false);
-            if (pipe is not null)
-            {
-                await using (pipe)
-                {
-                    return await ForwardAsync(pipe, route).ConfigureAwait(false);
-                }
-            }
-        }
-
-        return await RunManagedAsync(ReadManagedCliPath(), args).ConfigureAwait(false);
-    }
+        => await TryForwardAsync(args, Console.In, Console.Out, Console.Error).ConfigureAwait(false)
+            ?? await RunManagedAsync(ReadManagedCliPath(), args).ConfigureAwait(false);
 
     private static async Task<NamedPipeClientStream?> TryConnectAsync(string? providerOverride)
     {
@@ -61,18 +47,33 @@ internal static class Program
         }
     }
 
-    private static async Task<int> ForwardAsync(NamedPipeClientStream pipe, NativeRoutedCommand route)
+    internal static async Task<int?> TryForwardAsync(string[] args, TextReader input, TextWriter output, TextWriter error)
     {
+        if (!NativeCommandRouter.TryRoute(args, out var route) || route is null)
+        {
+            return null;
+        }
+
+        await using var pipe = await TryConnectAsync(route.ProviderOverride).ConfigureAwait(false);
+        if (pipe is null)
+        {
+            return null;
+        }
+
+        // Only a null result permits managed fallback. Never retry after consuming stdin or dispatching.
         try
         {
-            var request = DaemonWire.CreateRequestLine(route.Method, route.ArgumentsJson);
+            var arguments = route.StdinBatchStopOnError is bool stopOnError
+                ? NativeCommandRouter.SerializeBatchArguments(await input.ReadToEndAsync().ConfigureAwait(false), stopOnError)
+                : route.ArgumentsJson;
+            var request = DaemonWire.CreateRequestLine(route.Method, arguments);
             await pipe.WriteAsync(request).ConfigureAwait(false);
             await pipe.FlushAsync().ConfigureAwait(false);
             using var reader = new StreamReader(pipe, Encoding.UTF8, leaveOpen: true);
             var line = await reader.ReadLineAsync().ConfigureAwait(false);
             if (line is null)
             {
-                Console.Error.WriteLine("The persistent terminal session manager closed the pipe without a response; the command was not retried.");
+                error.WriteLine("The persistent terminal session manager closed the pipe without a response; the command was not retried.");
                 return 1;
             }
 
@@ -81,24 +82,29 @@ internal static class Program
             if (!TryGetProperty(root, "success", out var responseSuccess) ||
                 responseSuccess.ValueKind != JsonValueKind.True)
             {
-                var message = TryGetProperty(root, "error", out var error) && error.ValueKind == JsonValueKind.String
-                    ? error.GetString()
+                var message = TryGetProperty(root, "error", out var responseError) && responseError.ValueKind == JsonValueKind.String
+                    ? responseError.GetString()
                     : "The persistent terminal session manager returned an unsuccessful response.";
-                Console.Error.WriteLine(message);
+                if (route.Command == "batch")
+                {
+                    return JsonOutput.WriteBatchError(output, message);
+                }
+
+                error.WriteLine(message);
                 return 1;
             }
 
             if (!TryGetProperty(root, "result", out var result) || result.ValueKind != JsonValueKind.Object)
             {
-                Console.Error.WriteLine("The persistent terminal session manager returned an invalid result.");
+                error.WriteLine("The persistent terminal session manager returned an invalid result.");
                 return 1;
             }
 
-            return NativeCommandRouter.RenderResult(route, result, Console.Out, Console.Error);
+            return NativeCommandRouter.RenderResult(route, result, output, error);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or InvalidOperationException)
         {
-            Console.Error.WriteLine($"The persistent terminal operation failed without retry: {ex.Message}");
+            error.WriteLine($"The persistent terminal operation failed without retry: {ex.Message}");
             return 1;
         }
     }
