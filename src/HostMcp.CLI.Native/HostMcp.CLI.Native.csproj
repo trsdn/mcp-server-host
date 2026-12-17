@@ -17,6 +17,7 @@
   <ItemGroup>
     <Compile Include="..\HostMcp.CLI\DaemonIdentity.cs" Link="DaemonIdentity.cs" />
     <Compile Include="..\HostMcp.CLI\DaemonWire.cs" Link="DaemonWire.cs" />
+    <Compile Include="..\HostMcp.CLI\JsonOutput.cs" Link="JsonOutput.cs" />
   </ItemGroup>
 
 </Project>

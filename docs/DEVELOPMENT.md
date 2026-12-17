@@ -97,10 +97,11 @@ Coverage today:
 | In-memory provider semantics | `FakeTerminalProviderTests` |
 | Every tool including `batch` | `HostTerminalServiceTests` |
 | Decision target privacy, auto-label derivation, slot privacy and run orchestration | `HostTerminalServiceTests` |
+| Step-wise `run-steps` wiring, `verify` screen summary and per-call model overrides | `HostTerminalServiceTests` |
 | EHLLAPI escape table, provider probing, ProgIDs, function numbers | `ProviderTests`, `EhllapiMnemonicsTests` |
-| Generated tool surface, including `host_choose` and `host_run` | `GeneratedToolTests` |
-| CLI `run` value-slot privacy through a loopback decision endpoint | `ProcessBoundaryTests` |
-| Native fast-client argument routing | `GeneratedToolTests` |
+| Generated tool surface, including `host_choose`, `host_run`, `host_run_steps` and `host_verify` | `GeneratedToolTests` |
+| CLI `run`/`run-steps` privacy through a loopback decision endpoint, `decision set` without options | `ProcessBoundaryTests` |
+| Native fast-client argument routing and decision output parity | `GeneratedToolTests` |
 
 ```powershell
 dotnet test HostMcp.sln
@@ -125,7 +126,9 @@ dotnet run --project src/HostMcp.CLI -- choose A --goal "find the account field"
 ```
 
 Use `hostmcp decision status|enable|disable|reset|set` to inspect or manage the persisted
-`%APPDATA%\hostmcp\decision.json` configuration. Environment variables still override its values.
+`%APPDATA%\hostmcp\decision.json` configuration (`set --preset ms11|luna --account <gh login>` is
+the shortest setup). Environment variables still override its values. Tests point
+`HOSTMCP_DECISION_CONFIG` at a file in the test output directory instead.
 
 Automatic labels are opt-in (`choose --auto-labels` / MCP `autoLabels: true`): they are derived
 locally from static/protected screen text next to an unprotected field, then sent as prompt labels.
@@ -143,6 +146,11 @@ single-mnemonic key steps, plus a JSON object of actual values. It executes expl
 resolves all field steps on a screen in one model call, and resolves remaining steps against a new
 screen after an AID key. It stops on the first abstention or failure. Its final summary contains no
 screen text or field values.
+
+`hostmcp run-steps` / MCP `host_run_steps` re-reads the screen before every step and decides one
+step at a time through `LocalDecision.RunAsync`; step `args` stay local. `hostmcp verify` / MCP
+`host_verify` sends a capped (8 KB) screen summary with visible text to the model. Both, and
+`choose`, accept per-call `--model`, `--account` and `--escalate` overrides and report `timings_ms`.
 
 ## Manual verification against a real emulator
 

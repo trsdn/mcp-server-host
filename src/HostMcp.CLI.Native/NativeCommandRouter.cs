@@ -19,9 +19,11 @@ internal static class NativeCommandRouter
         String,
         Number,
         Boolean,
+        Double,
+        Raw,
     }
 
-    private readonly record struct Value(ValueKind Kind, string? Text = null, int Number = 0, bool Boolean = false)
+    private readonly record struct Value(ValueKind Kind, string? Text = null, int Number = 0, bool Boolean = false, double Real = 0)
     {
         public static Value Null => new(ValueKind.Null);
 
@@ -32,6 +34,10 @@ internal static class NativeCommandRouter
         public static Value NumberValue(int value) => new(ValueKind.Number, Number: value);
 
         public static Value BooleanValue(bool value) => new(ValueKind.Boolean, Boolean: value);
+
+        public static Value DoubleValue(double value) => new(ValueKind.Double, Real: value);
+
+        public static Value RawJson(string json) => new(ValueKind.Raw, Text: json);
 
         public void Write(Utf8JsonWriter writer)
         {
@@ -49,6 +55,12 @@ internal static class NativeCommandRouter
                 case ValueKind.Boolean:
                     writer.WriteBooleanValue(Boolean);
                     break;
+                case ValueKind.Double:
+                    writer.WriteNumberValue(Real);
+                    break;
+                case ValueKind.Raw:
+                    writer.WriteRawValue(Text!, skipInputValidation: false);
+                    break;
                 default:
                     throw new InvalidOperationException("Unsupported native argument type.");
             }
@@ -59,6 +71,9 @@ internal static class NativeCommandRouter
     {
         ArgumentNullException.ThrowIfNull(args);
         route = null;
+
+        // -q/--quiet is a global no-op flag the managed CLI also accepts.
+        args = Array.FindAll(args, argument => argument is not ("-q" or "--quiet"));
         if (args.Length == 0)
         {
             return false;
@@ -94,7 +109,8 @@ internal static class NativeCommandRouter
             flagAliases,
             out var positional,
             out var options,
-            out var flags))
+            out var flags,
+            out var stepTexts))
         {
             return false;
         }
@@ -309,6 +325,105 @@ internal static class NativeCommandRouter
                 method = "BatchAsync";
                 values = [Value.String(steps), Value.BooleanValue(!flags.Contains("continue-on-error"))];
                 break;
+            case "choose":
+                // Text output stays with the managed CLI; the fast path renders JSON only.
+                if (!json || positional.Count != 1 || !options.TryGetValue("goal", out var chooseGoal))
+                {
+                    return false;
+                }
+
+                var planSteps = Value.Null;
+                if (options.TryGetValue("steps", out var planJson))
+                {
+                    if (!TryStringArray(planJson, out var normalizedPlan))
+                    {
+                        return false;
+                    }
+
+                    planSteps = Value.RawJson(normalizedPlan);
+                }
+
+                method = "HostChooseAsync";
+                values =
+                [
+                    Value.String(positional[0]),
+                    Value.String(chooseGoal),
+                    Value.String(options.GetValueOrDefault("target-labels")),
+                    Value.BooleanValue(flags.Contains("allow-cloud")),
+                    planSteps,
+                    Value.BooleanValue(flags.Contains("auto-labels")),
+                    Value.String(options.GetValueOrDefault("model")),
+                    Value.String(options.GetValueOrDefault("account")),
+                    Value.String(options.GetValueOrDefault("escalate")),
+                ];
+                break;
+            case "run-steps":
+                if (positional.Count != 1 ||
+                    !options.TryGetValue("goal", out var runGoal) ||
+                    !TryThreshold(options, out var runThreshold))
+                {
+                    return false;
+                }
+
+                string? stepsFile = null;
+                if (options.TryGetValue("steps-json", out var stepsPath))
+                {
+                    stepsFile = stepsPath == "-" ? null : ReadInputFile(stepsPath);
+                    if (stepsFile is null)
+                    {
+                        return false;
+                    }
+                }
+
+                if (stepTexts.Count == 0 && stepsFile is null)
+                {
+                    return false;
+                }
+
+                string runSteps;
+                try
+                {
+                    runSteps = JsonOutput.CombineSteps(stepTexts, stepsFile);
+                }
+                catch (ArgumentException)
+                {
+                    return false;
+                }
+
+                method = "HostRunStepsAsync";
+                values =
+                [
+                    Value.String(positional[0]),
+                    Value.String(runGoal),
+                    Value.String(runSteps),
+                    Value.BooleanValue(flags.Contains("allow-cloud")),
+                    Value.DoubleValue(runThreshold),
+                    Value.BooleanValue(flags.Contains("auto-labels")),
+                    Value.String(options.GetValueOrDefault("model")),
+                    Value.String(options.GetValueOrDefault("account")),
+                    Value.String(options.GetValueOrDefault("escalate")),
+                ];
+                break;
+            case "verify":
+                if (positional.Count != 1 ||
+                    !options.TryGetValue("expect", out var expectation) ||
+                    !TryThreshold(options, out var verifyThreshold))
+                {
+                    return false;
+                }
+
+                method = "HostVerifyAsync";
+                values =
+                [
+                    Value.String(positional[0]),
+                    Value.String(expectation),
+                    Value.BooleanValue(flags.Contains("allow-cloud")),
+                    Value.DoubleValue(verifyThreshold),
+                    Value.String(options.GetValueOrDefault("model")),
+                    Value.String(options.GetValueOrDefault("account")),
+                    Value.String(options.GetValueOrDefault("escalate")),
+                ];
+                break;
             default:
                 return false;
         }
@@ -333,6 +448,15 @@ internal static class NativeCommandRouter
                 : "The terminal operation failed.";
             error.WriteLine(message);
             return 1;
+        }
+
+        if (route.Command is "choose" or "run-steps" or "verify")
+        {
+            output.WriteLine(JsonOutput.WithoutNulls(result));
+            var completed = TryGetProperty(result, "outcome", out var outcome) &&
+                outcome.ValueKind == JsonValueKind.String &&
+                outcome.GetString() == "completed";
+            return route.Command == "run-steps" && !completed ? 1 : 0;
         }
 
         if (route.Json || route.Command == "batch")
@@ -434,6 +558,69 @@ internal static class NativeCommandRouter
                 Add(optionAliases, "input", "-i", "--input");
                 flagAliases["--continue-on-error"] = "continue-on-error";
                 break;
+            case "choose":
+                Add(optionAliases, "goal", "--goal");
+                Add(optionAliases, "target-labels", "--target-labels");
+                Add(optionAliases, "steps", "--steps");
+                AddDecisionOptions(optionAliases, flagAliases);
+                flagAliases["--auto-labels"] = "auto-labels";
+                break;
+            case "run-steps":
+                Add(optionAliases, "goal", "--goal");
+                Add(optionAliases, "step", "--step");
+                Add(optionAliases, "steps-json", "--steps-json");
+                Add(optionAliases, "threshold", "--threshold");
+                AddDecisionOptions(optionAliases, flagAliases);
+                flagAliases["--auto-labels"] = "auto-labels";
+                break;
+            case "verify":
+                Add(optionAliases, "expect", "--expect");
+                Add(optionAliases, "threshold", "--threshold");
+                AddDecisionOptions(optionAliases, flagAliases);
+                break;
+        }
+    }
+
+    private static void AddDecisionOptions(Dictionary<string, string> optionAliases, Dictionary<string, string> flagAliases)
+    {
+        Add(optionAliases, "model", "--model");
+        Add(optionAliases, "account", "--account");
+        Add(optionAliases, "escalate", "--escalate");
+        flagAliases["--allow-cloud"] = "allow-cloud";
+    }
+
+    private static bool TryThreshold(Dictionary<string, string> options, out double threshold)
+    {
+        threshold = 0.75;
+        return !options.TryGetValue("threshold", out var raw) ||
+            (double.TryParse(raw, NumberStyles.Float, CultureInfo.InvariantCulture, out threshold) && double.IsFinite(threshold));
+    }
+
+    private static bool TryStringArray(string json, out string normalized)
+    {
+        normalized = string.Empty;
+        try
+        {
+            using var document = JsonDocument.Parse(json);
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                return false;
+            }
+
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                if (item.ValueKind != JsonValueKind.String)
+                {
+                    return false;
+                }
+            }
+
+            normalized = document.RootElement.GetRawText();
+            return true;
+        }
+        catch (JsonException)
+        {
+            return false;
         }
     }
 
@@ -451,11 +638,13 @@ internal static class NativeCommandRouter
         Dictionary<string, string> flagAliases,
         out List<string> positional,
         out Dictionary<string, string> options,
-        out HashSet<string> flags)
+        out HashSet<string> flags,
+        out List<string> stepTexts)
     {
         positional = [];
         options = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         flags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        stepTexts = [];
 
         for (var index = 0; index < args.Length; index++)
         {
@@ -501,6 +690,11 @@ internal static class NativeCommandRouter
                     }
 
                     value = args[++index];
+                }
+
+                if (option == "step")
+                {
+                    stepTexts.Add(value);
                 }
 
                 options[option] = value;

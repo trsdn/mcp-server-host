@@ -44,3 +44,12 @@ public sealed class ToolNameAttribute : Attribute
     /// <summary>Gets the explicit snake_case tool name.</summary>
     public string Name { get; }
 }
+
+/// <summary>
+/// Marks a service method whose MCP tool changes the host screen, so the generated tool is
+/// annotated <c>Destructive = true</c> and clients can ask for confirmation.
+/// </summary>
+[AttributeUsage(AttributeTargets.Method)]
+public sealed class DestructiveToolAttribute : Attribute
+{
+}

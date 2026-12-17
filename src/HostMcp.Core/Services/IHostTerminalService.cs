@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using HostMcp.Core.Attributes;
+using LocalDecisions;
 
 namespace HostMcp.Core.Services;
 
@@ -228,9 +229,12 @@ public interface IHostTerminalService
     /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
     /// <param name="steps">Optional plan of field descriptions to resolve in one decision call.</param>
     /// <param name="autoLabels">Derive labels locally from protected screen text.</param>
+    /// <param name="model">Per-call decision model or preset.</param>
+    /// <param name="account">Per-call GitHub account for gh authentication.</param>
+    /// <param name="escalate">Per-call escalation setting.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
-    /// <returns>A target and action proposal, or a plan proposal or abstention.</returns>
-    [Description("Proposes a visible terminal field and a supported host command for a goal. This tool is advisory only: it never sends field values, screen text, or passwords to the decision model, and it never executes the proposed command. Optional targetLabelsJson maps field indexes to non-sensitive labels only. Optional autoLabels derives labels from protected screen text locally; when enabled, those labels are sent to the model. Optional steps is a 1-10 item plan of field descriptions (1-200 characters each) resolved in one decision call against the current screen; steps describe fields, never values the agent intends to type. Results reflect the screen before the plan runs. After an Enter/AID key changes the screen, call choose again.")]
+    /// <returns>A target and action proposal, or a plan proposal or abstention, with collect/decide/total timings.</returns>
+    [Description("Proposes a visible terminal field and a supported host command for a goal. This tool is advisory only: it never sends field values, screen text, or passwords to the decision model, and it never executes the proposed command. Optional targetLabelsJson maps field indexes to non-sensitive labels only. Optional autoLabels derives labels from protected screen text locally; when enabled, those labels are sent to the model. Optional steps is a 1-10 item plan of field descriptions (1-200 characters each) resolved in one decision call against the current screen; steps describe fields, never values the agent intends to type. Results reflect the screen before the plan runs. After an Enter/AID key changes the screen, call choose again. Results include timings_ms (collect, decide, total).")]
     Task<object> HostChooseAsync(
         [Description("Emulator short session name, for example 'A'.")] string session,
         [Description("The goal to make a field/action proposal for. Do not include credentials or other secrets.")] string goal,
@@ -238,7 +242,10 @@ public interface IHostTerminalService
         [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
         [Description("Optional string array of 1-10 steps, each 1-200 characters. Describe which field each step refers to; never include field values to type. All results use the current screen snapshot.")] string[]? steps = null,
         CancellationToken cancellationToken = default,
-        [Description("Derive labels locally from protected screen text immediately left of each unprotected field, falling back to the row above. These labels are sent to the configured decision model. Default false.")] bool autoLabels = false);
+        [Description("Derive labels locally from protected screen text immediately left of each unprotected field, falling back to the row above. These labels are sent to the configured decision model. Default false.")] bool autoLabels = false,
+        [Description("Optional decision model for this call only: a preset ('ms11', 'luna') or a model ID. Overrides the saved configuration.")] string? model = null,
+        [Description("Optional GitHub login whose gh token authenticates this call only (auth gh). Overrides the saved account.")] string? account = null,
+        [Description("Optional escalation for this call only: 'auto', 'luna', 'ms11', 'none' or a model ID. Overrides the saved setting.")] string? escalate = null);
 
     /// <summary>Executes a caller-authored multi-screen plan with field values kept out of decision requests.</summary>
     /// <param name="session">Emulator short name.</param>
@@ -249,6 +256,9 @@ public interface IHostTerminalService
     /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
     /// <param name="autoLabels">Derive safe labels locally from protected screen text.</param>
     /// <param name="cancellationToken">Cancellation token.</param>
+    /// <param name="model">Per-call decision model or preset.</param>
+    /// <param name="account">Per-call GitHub account for gh authentication.</param>
+    /// <param name="escalate">Per-call escalation setting.</param>
     /// <returns>Per-step outcomes and a value-free final screen summary.</returns>
     [Description("Executes a user-authored host plan, stopping at the first abstained or failed step. steps is a JSON array of objects: field steps use {\"text\":\"describe the field\",\"value\":\"slotName\"}; key steps use {\"text\":\"describe the key press\",\"keys\":\"[enter]\"}. values is a JSON object mapping slot names to actual text; actual values are used only for local write_field calls and are never sent to the decision model. Field steps for one screen are resolved in one decision call; after an AID key, the remaining field steps are resolved against the new screen. Do not include secrets in goal, step text, or target labels. The final screen summary excludes field values.")]
     Task<HostRunResult> HostRunAsync(
@@ -259,5 +269,55 @@ public interface IHostTerminalService
         [Description("Optional JSON object mapping visible field indexes (as strings) to non-sensitive labels.")] string? targetLabelsJson = null,
         [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
         [Description("Derive labels locally from protected screen text. When enabled, those labels are sent to the model. Default false.")] bool autoLabels = false,
+        CancellationToken cancellationToken = default,
+        [Description("Optional decision model for this call only: a preset ('ms11', 'luna') or a model ID. Overrides the saved configuration.")] string? model = null,
+        [Description("Optional GitHub login whose gh token authenticates this call only (auth gh). Overrides the saved account.")] string? account = null,
+        [Description("Optional escalation for this call only: 'auto', 'luna', 'ms11', 'none' or a model ID. Overrides the saved setting.")] string? escalate = null);
+
+    /// <summary>Runs steps one screen at a time: observe the current fields, decide one step, execute it, repeat.</summary>
+    /// <param name="session">Emulator short name.</param>
+    /// <param name="goal">The user's goal.</param>
+    /// <param name="steps">JSON array of step strings or objects with text and local args.</param>
+    /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
+    /// <param name="threshold">Confidence threshold.</param>
+    /// <param name="autoLabels">Derive labels locally from protected screen text.</param>
+    /// <param name="model">Per-call decision model or preset.</param>
+    /// <param name="account">Per-call GitHub account for gh authentication.</param>
+    /// <param name="escalate">Per-call escalation setting.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>The run outcome with per-step decisions, results and timings.</returns>
+    [DestructiveTool]
+    [Description("Executes 1-20 steps one at a time. Before each step it reads the current screen fresh (the same field candidates as host_choose plus a 'keyboard' target for whole-screen key presses), lets the decision model pick a field and one of write_field, read_field, set_cursor or send_keys, and executes it. steps is a JSON array of strings or {\"text\":\"describe the step\",\"args\":{\"text\":\"value to type\",\"keys\":\"[enter]\"}} objects. Only step text is sent to the model; args are used locally (write_field types args.text, send_keys presses args.keys). Stops at the first abstained, stuck (same field and action on an unchanged screen), stale or failed step. Outcome: completed, abstained, stuck, stale or failed. This tool changes the host screen.")]
+    Task<RunResult> HostRunStepsAsync(
+        [Description("Emulator short session name, for example 'A'.")] string session,
+        [Description("The user's goal. Do not include credentials or other secrets.")] string goal,
+        [Description("JSON array of 1-20 steps (1-200 characters of text each): a string, or {\"text\":\"...\",\"args\":{\"text\":\"...\",\"keys\":\"...\"}}. Step text is sent to the model; args stay local.")] string steps,
+        [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
+        [Description("Confidence threshold 0.5-1 for a target and an action. Default 0.75.")] double threshold = 0.75,
+        [Description("Derive labels locally from protected screen text. When enabled, those labels are sent to the model. Default false.")] bool autoLabels = false,
+        [Description("Optional decision model for this call only: a preset ('ms11', 'luna') or a model ID. Overrides the saved configuration.")] string? model = null,
+        [Description("Optional GitHub login whose gh token authenticates this call only (auth gh). Overrides the saved account.")] string? account = null,
+        [Description("Optional escalation for this call only: 'auto', 'luna', 'ms11', 'none' or a model ID. Overrides the saved setting.")] string? escalate = null,
+        CancellationToken cancellationToken = default);
+
+    /// <summary>Asks the decision model whether an expectation holds for the current screen.</summary>
+    /// <param name="session">Emulator short name.</param>
+    /// <param name="expectation">What should be true about the screen.</param>
+    /// <param name="allowCloud">Explicitly permits a configured cloud decision endpoint.</param>
+    /// <param name="threshold">Probability threshold.</param>
+    /// <param name="model">Per-call decision model or preset.</param>
+    /// <param name="account">Per-call GitHub account for gh authentication.</param>
+    /// <param name="escalate">Per-call escalation setting.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
+    /// <returns>verified, not-verified or uncertain, with the probability and timings.</returns>
+    [Description("Checks whether an expectation holds for the current screen, for example 'the sign-on completed' or 'an error message is shown'. Sends a compact screen summary (at most 8 KB: cursor, keyboard lock, visible fields and the visible screen text with hidden fields blanked) to the decision model, so do not use it on screens showing data that must not leave the machine. Outcome: verified, not-verified or uncertain (probability within the threshold). Read-only.")]
+    Task<HostVerifyResult> HostVerifyAsync(
+        [Description("Emulator short session name, for example 'A'.")] string session,
+        [Description("What should be true about the current screen, at most 500 characters.")] string expectation,
+        [Description("Explicit opt-in to a configured cloud decision endpoint. Default false.")] bool allowCloud = false,
+        [Description("Probability threshold 0.5-1 for verified or not-verified. Default 0.75.")] double threshold = 0.75,
+        [Description("Optional decision model for this call only: a preset ('ms11', 'luna') or a model ID. Overrides the saved configuration.")] string? model = null,
+        [Description("Optional GitHub login whose gh token authenticates this call only (auth gh). Overrides the saved account.")] string? account = null,
+        [Description("Optional escalation for this call only: 'auto', 'luna', 'ms11', 'none' or a model ID. Overrides the saved setting.")] string? escalate = null,
         CancellationToken cancellationToken = default);
 }

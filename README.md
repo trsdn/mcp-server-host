@@ -121,6 +121,8 @@ structured `no_provider` error explaining what is missing, instead of crashing.
 | `batch` | Runs several steps in one round trip, with readiness waits between them. |
 | `host_choose` | Optional proposal-only field/action selection; never executes the proposal. |
 | `host_run` | Executes a caller-authored multi-screen plan, stopping at the first abstained or failed step. |
+| `host_run_steps` | Decides and executes steps one at a time against the screen at that moment (destructive). |
+| `host_verify` | Asks the decision model whether an expectation holds for the current screen. |
 
 Full parameter reference: [docs/TOOLS.md](docs/TOOLS.md).
 
@@ -206,7 +208,7 @@ example):
 | `HOSTMCP_READY_TIMEOUT_SECONDS` | `30` | Timeout for OIA readiness and text waits. |
 | `HOSTMCP_POLL_INTERVAL_MS` | `100` | OIA polling interval. |
 | `HOSTMCP_ROWS` / `HOSTMCP_COLUMNS` | `24` / `80` | Presentation space size assumed by the EHLLAPI provider (it cannot query it). |
-| `HOSTMCP_DECISIONS` | `off` | Set to `on` to enable local decision requests for `choose`, `host_choose`, and `host_run`. |
+| `HOSTMCP_DECISIONS` | `off` | Set to `on` to enable local decision requests for `choose`, `run`, `run-steps`, `verify` and the matching MCP tools. |
 | `HOSTMCP_DECISION_ENDPOINT` | Copilot System One | Override the endpoint; cloud endpoints require explicit consent. |
 | `HOSTMCP_DECISION_MODEL` | Format-dependent | Decision model identifier. |
 | `HOSTMCP_DECISION_FORMAT` | `systemone` | Response format: `systemone` or `decisions`. |
@@ -218,13 +220,22 @@ The CLI can optionally keep its provider and terminal sessions alive between com
 `--persistent` or `HOSTMCP_PERSISTENT_CLI=1`. See
 [docs/PERSISTENT_CLI.md](docs/PERSISTENT_CLI.md) for daemon lifecycle, opt-out and limitations.
 The optional `hostmcp-fast` NativeAOT executable forwards eligible calls to that daemon without
-starting the managed runtime. It falls back to the configured managed CLI when no daemon responds
+starting the managed runtime, including `choose --json`, `run-steps` and `verify`, and accepts the
+same global `-q`/`--quiet` flag as `hostmcp`. It falls back to the configured managed CLI when no daemon responds
 or a command needs local CLI behavior. `scripts\install-local.ps1 -Version <version>` installs the
 local tools and configures the fallback path; the script is not run automatically.
 
-Use `hostmcp decision status|enable|disable|reset|set [--endpoint ...] [--format ...] [--model ...] [--auth ...] [--escalate ...]`
-to inspect and manage the local opt-in decision configuration. The default file is
-`%APPDATA%\hostmcp\decision.json`; environment variables override persisted values.
+Use `hostmcp decision status|enable|disable|reset|set [--preset ms11|luna] [--endpoint ...] [--format ...] [--model ...] [--auth ...] [--account <gh login>] [--escalate ...]`
+to inspect and manage the local opt-in decision configuration. A preset sets endpoint, format, model
+and `gh` auth; explicit options override it. `decision set` without options prints its usage and
+changes nothing. The default file is
+`%APPDATA%\hostmcp\decision.json`; environment variables override persisted values. `decision status`
+also reports `account`, `escalate` and the resolved `escalation` model.
+
+`choose`, `run`, `run-steps` and `verify` (and their MCP tools) accept per-call `--model` (a preset
+or model ID), `--account` and `--escalate` overrides that apply to that one request only. The
+`choose`, `run-steps` and `verify` JSON results include `timings_ms` in milliseconds (`collect`, `decide`, `total` for `choose`/`verify`;
+`observe`, `decide`, `act`, `total` for `run-steps`).
 
 The `hostmcp choose <SESSION> --goal ...` command and MCP `host_choose` tool return a proposal
 only; they never execute a host command. For several fields, pass all steps to `choose` once
@@ -247,6 +258,19 @@ and slot names in `--steps`, actual values only in `--values`; values are suppli
 `[enter]`; after an AID key the next field steps are resolved against the new screen. The run stops
 at the first abstention or failure and returns a final screen summary with no screen text or field
 values. See [docs/TOOLS.md](docs/TOOLS.md) for the JSON shape and examples.
+
+`hostmcp run-steps <SESSION> --goal ... --step "user id field" [--steps-json FILE|-]` / MCP
+`host_run_steps` decides each step against the screen as it is at that moment (fields are read
+again after every step), then executes it with `write_field`, `read_field`, `set_cursor` or
+`send_keys`. Values to type and keys to press go in each step's local `args`
+(`{"text":"user id field","args":{"text":"..."}}`, `{"text":"sign on","args":{"keys":"[enter]"}}`)
+and are never sent to the model. Outcomes: `completed`, `abstained`, `stuck`, `stale` or `failed`;
+the CLI exits non-zero unless the run completed.
+
+`hostmcp verify <SESSION> --expect "the main menu is shown"` / MCP `host_verify` returns
+`verified`, `not-verified` or `uncertain` (exit code 0 for every outcome). Unlike `choose`, verify
+**sends the visible screen text** (hidden fields blanked, at most 8 KB) to the decision model; do
+not use it on screens that show data the endpoint must not see.
 
 ---
 

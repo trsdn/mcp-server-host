@@ -1,8 +1,10 @@
 using System.ComponentModel;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using HostMcp.ComInterop;
 using HostMcp.Core.Services;
+using LocalDecisions;
 using ModelContextProtocol.Server;
 using Xunit;
 
@@ -35,6 +37,8 @@ public class GeneratedToolTests
         "batch",
         "host_choose",
         "host_run",
+        "host_run_steps",
+        "host_verify",
     ];
 
     private static IReadOnlyList<MethodInfo> ToolMethods()
@@ -157,6 +161,134 @@ public class GeneratedToolTests
         Assert.False(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(
             ["get-cursor", "A", "--no-persistent"],
             out _));
+    }
+
+    [Fact]
+    public void HostRunSteps_IsTheOnlyToolExplicitlyMarkedDestructive()
+    {
+        var destructive = ToolMethods()
+            .Where(method => method.GetCustomAttributesData()
+                .Single(data => data.AttributeType == typeof(McpServerToolAttribute))
+                .NamedArguments.Any(argument => argument.MemberName == "Destructive" && Equals(argument.TypedValue.Value, true)))
+            .Select(method => method.GetCustomAttribute<McpServerToolAttribute>()!.Name);
+
+        Assert.Equal(["host_run_steps"], destructive);
+    }
+
+    [Fact]
+    public void NativeCliRouter_RoutesDecisionCommandsWithTheSameServiceArguments()
+    {
+        Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(
+            ["-q", "verify", "A", "--expect", "sign-on complete", "--threshold", "0.8", "--model", "luna", "--allow-cloud"],
+            out var verify));
+        Assert.Equal("HostVerifyAsync", verify!.Method);
+        Assert.Equal(
+            """["A","sign-on complete",true,0.8,"luna",null,null]""",
+            Encoding.UTF8.GetString(verify.ArgumentsJson));
+
+        Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(
+            ["run-steps", "A", "--goal", "sign on", "--step", "user id field", "--step", "press enter",
+                "--account", "me", "--escalate", "none", "--quiet"],
+            out var run));
+        Assert.Equal("HostRunStepsAsync", run!.Method);
+        Assert.Equal(
+            """["A","sign on","[\u0022user id field\u0022,\u0022press enter\u0022]",false,0.75,false,null,"me","none"]""",
+            Encoding.UTF8.GetString(run.ArgumentsJson));
+        using (var arguments = JsonDocument.Parse(run.ArgumentsJson))
+        {
+            Assert.Equal(2, JsonDocument.Parse(arguments.RootElement[2].GetString()!).RootElement.GetArrayLength());
+        }
+
+        Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(
+            ["choose", "A", "--goal", "sign on", "--steps", """["user id","password"]""", "--model", "ms11", "--json"],
+            out var choose));
+        Assert.Equal("HostChooseAsync", choose!.Method);
+        Assert.Equal(
+            """["A","sign on",null,false,["user id","password"],false,"ms11",null,null]""",
+            Encoding.UTF8.GetString(choose.ArgumentsJson));
+    }
+
+    [Theory]
+    [InlineData("choose", "A", "--goal", "sign on")]
+    [InlineData("choose", "A", "--goal", "sign on", "--steps", "{}", "--json")]
+    [InlineData("run-steps", "A", "--goal", "sign on", "--steps-json", "-")]
+    [InlineData("run-steps", "A", "--goal", "sign on")]
+    [InlineData("run-steps", "A", "--goal", "sign on", "--step", "x", "--threshold", "high")]
+    [InlineData("verify", "A", "--expect", "ok", "--threshold", "NaN")]
+    [InlineData("verify", "A")]
+    public void NativeCliRouter_FallsBackForInputItCannotEncode(params string[] args)
+    {
+        Assert.False(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(args, out _));
+    }
+
+    [Fact]
+    public void ManagedCli_AttachesStdinStepsJsonSoTheParserAcceptsIt()
+    {
+        Assert.Equal(
+            ["run-steps", "A", "--steps-json=-", "--allow-cloud", "--", "--steps-json", "-"],
+            HostMcp.CLI.Program.NormalizeStdinArguments(
+                ["run-steps", "A", "--steps-json", "-", "--allow-cloud", "--", "--steps-json", "-"]));
+        Assert.Equal(
+            ["run-steps", "A", "--steps-json", "plan.json"],
+            HostMcp.CLI.Program.NormalizeStdinArguments(["run-steps", "A", "--steps-json", "plan.json"]));
+    }
+
+    [Fact]
+    public void NativeCliRouter_RendersDecisionResultsLikeTheManagedCli()
+    {
+        var verify = HostVerifyResult.From(
+            new VerifyResult("uncertain", "sign-on complete", null, 0.75, "test-model", 12),
+            new Dictionary<string, long> { ["collect"] = 1, ["decide"] = 12, ["total"] = 13 });
+        var run = new RunResult(
+            "failed",
+            "sign on",
+            [
+                new RunStepResult(1, "user id field", "executed", "1", "USERID:", "write_field", 0.99, 0.98, "test-model")
+                {
+                    Result = new HostRunStepActionResult(1),
+                    TimingsMs = new Dictionary<string, long> { ["observe"] = 1, ["decide"] = 2, ["act"] = 3 },
+                },
+                new RunStepResult(2, "press enter", "failed", "keyboard", "keyboard", "send_keys", 0.9, 0.9, "test-model")
+                {
+                    Error = "send_keys needs args.keys for this step.",
+                },
+            ],
+            1)
+        {
+            TimingsMs = new Dictionary<string, long> { ["observe"] = 2, ["decide"] = 4, ["act"] = 3, ["total"] = 9 },
+        };
+
+        AssertNativeMatchesManaged(["verify", "A", "--expect", "sign-on complete"], verify, expectedExitCode: 0);
+        AssertNativeMatchesManaged(["run-steps", "A", "--goal", "sign on", "--step", "x"], run, expectedExitCode: 1);
+    }
+
+    private static void AssertNativeMatchesManaged<T>(string[] command, T result, int expectedExitCode)
+        where T : notnull
+    {
+        // The daemon writes snake_case JSON including nulls; the managed proxy reads it back into the declared type.
+        var daemonOptions = new JsonSerializerOptions
+        {
+            PropertyNamingPolicy = JsonNamingPolicy.SnakeCaseLower,
+            PropertyNameCaseInsensitive = true,
+        };
+        var daemonJson = JsonSerializer.Serialize(result, daemonOptions);
+        var withoutNulls = typeof(HostMcp.CLI.Program).Assembly
+            .GetType("HostMcp.CLI.JsonOutput", throwOnError: true)!
+            .GetMethod("WithoutNulls", [typeof(string)])!;
+        var managed = (string)withoutNulls.Invoke(
+            null,
+            [JsonSerializer.Serialize(JsonSerializer.Deserialize<T>(daemonJson, daemonOptions), ToolInvoker.JsonOptions)])!;
+
+        Assert.True(HostMcp.CLI.Native.NativeCommandRouter.TryRoute(command, out var route));
+        using var document = JsonDocument.Parse(daemonJson);
+        using var output = new StringWriter();
+        using var error = new StringWriter();
+        var exitCode = HostMcp.CLI.Native.NativeCommandRouter.RenderResult(route!, document.RootElement, output, error);
+
+        Assert.Equal(expectedExitCode, exitCode);
+        Assert.Equal(managed, output.ToString().TrimEnd());
+        Assert.DoesNotContain("null", managed, StringComparison.Ordinal);
+        Assert.Contains("\"timings_ms\"", managed, StringComparison.Ordinal);
     }
 
     [Fact]

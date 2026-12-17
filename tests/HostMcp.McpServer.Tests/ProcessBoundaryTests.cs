@@ -338,6 +338,120 @@ public sealed class ProcessBoundaryTests
         _ = await diagnostics;
     }
 
+    [Fact]
+    public async Task CliRunStepsAndVerify_DecideOnTheLiveScreenAndKeepStepArgsLocal()
+    {
+        using var endpoint = FakeDecisionEndpoint.Start();
+        var cliAssembly = typeof(HostMcp.CLI.Program).Assembly.Location;
+        var id = Guid.NewGuid().ToString("N");
+        const string StepValue = "CLI_STEP_SECRET";
+        var stepsFile = Path.Combine(AppContext.BaseDirectory, $"run-steps-{id}.json");
+        File.WriteAllText(stepsFile, $$$"""[{"text":"user id field","args":{"text":"{{{StepValue}}}"}}]""");
+        var environment = new Dictionary<string, string?>
+        {
+            ["HOSTMCP_PROVIDER"] = "fake",
+            ["HOSTMCP_SESSION_MANAGER_INSTANCE"] = id,
+            ["HOSTMCP_DECISIONS"] = "on",
+            ["HOSTMCP_DECISION_CONFIG"] = Path.Combine(AppContext.BaseDirectory, $"decision-{id}.json"),
+            ["HOSTMCP_DECISION_ENDPOINT"] = endpoint.Address.ToString(),
+            ["HOSTMCP_DECISION_FORMAT"] = "decisions",
+            ["HOSTMCP_DECISION_AUTH"] = "none",
+            ["HOSTMCP_DECISION_MODEL"] = "test-model",
+            ["HOSTMCP_DECISION_ESCALATE"] = "none",
+        };
+
+        try
+        {
+            var run = await RunDotnetAsync(
+                cliAssembly,
+                ["-q", "run-steps", "A", "--goal", "sign on", "--steps-json", stepsFile, "--allow-cloud", "--provider", "fake", "--persistent"],
+                environment);
+
+            Assert.True(run.ExitCode == 0, run.StandardError + run.StandardOutput);
+            Assert.DoesNotContain(StepValue, run.StandardOutput, StringComparison.Ordinal);
+            Assert.DoesNotContain("null", run.StandardOutput, StringComparison.Ordinal);
+            using (var json = JsonDocument.Parse(run.StandardOutput))
+            {
+                Assert.Equal("completed", json.RootElement.GetProperty("outcome").GetString());
+                var step = json.RootElement.GetProperty("steps")[0];
+                Assert.Equal("0", step.GetProperty("target").GetString());
+                Assert.Equal("write_field", step.GetProperty("action").GetString());
+                Assert.True(json.RootElement.GetProperty("timings_ms").TryGetProperty("observe", out _));
+            }
+
+            var runRequest = Assert.Single(endpoint.RequestBodies);
+            Assert.DoesNotContain(StepValue[..8], runRequest, StringComparison.Ordinal);
+
+            var verify = await RunDotnetAsync(
+                cliAssembly,
+                ["verify", "A", "--expect", "the logon screen is shown", "--allow-cloud", "--provider", "fake", "--persistent"],
+                environment);
+
+            Assert.True(verify.ExitCode == 0, verify.StandardError + verify.StandardOutput);
+            using (var json = JsonDocument.Parse(verify.StandardOutput))
+            {
+                // The fake endpoint never answers the verify question, so the core reports uncertain.
+                Assert.Equal("uncertain", json.RootElement.GetProperty("outcome").GetString());
+                Assert.False(json.RootElement.TryGetProperty("probability", out _));
+            }
+
+            Assert.Contains(endpoint.RequestBodies, body => body.Contains("SAMPLE LOGON SCREEN", StringComparison.Ordinal));
+        }
+        finally
+        {
+            _ = await RunDotnetAsync(cliAssembly, ["daemon", "--stop", "--provider", "fake"], environment);
+            File.Delete(stepsFile);
+        }
+    }
+
+    [Fact]
+    public async Task CliRunSteps_ReadsStepsJsonFromStandardInput()
+    {
+        var cliAssembly = typeof(HostMcp.CLI.Program).Assembly.Location;
+        var environment = new Dictionary<string, string?> { ["HOSTMCP_PROVIDER"] = "fake" };
+
+        var run = await RunDotnetAsync(
+            cliAssembly,
+            ["-q", "run-steps", "A", "--goal", "sign on", "--steps-json", "-", "--provider", "fake"],
+            environment,
+            standardInput: "not json");
+
+        var output = run.StandardError + run.StandardOutput;
+        Assert.NotEqual(0, run.ExitCode);
+        Assert.Contains("--steps-json must contain a JSON array of steps", output, StringComparison.Ordinal);
+        Assert.DoesNotContain("Option does not have a name", output, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CliDecisionSet_RequiresAnOptionBeforeWritingTheConfig()
+    {
+        var cliAssembly = typeof(HostMcp.CLI.Program).Assembly.Location;
+        var configPath = Path.Combine(AppContext.BaseDirectory, $"decision-set-{Guid.NewGuid():N}.json");
+        var environment = new Dictionary<string, string?> { ["HOSTMCP_DECISION_CONFIG"] = configPath };
+
+        try
+        {
+            var empty = await RunDotnetAsync(cliAssembly, ["decision", "set"], environment);
+            Assert.NotEqual(0, empty.ExitCode);
+            Assert.False(File.Exists(configPath));
+
+            var help = await RunDotnetAsync(cliAssembly, ["decision", "set", "--help"], environment);
+            Assert.Equal(0, help.ExitCode);
+            Assert.False(File.Exists(configPath));
+
+            var preset = await RunDotnetAsync(cliAssembly, ["decision", "set", "--preset", "luna", "--account", "octocat"], environment);
+            Assert.True(preset.ExitCode == 0, preset.StandardError + preset.StandardOutput);
+            using var status = JsonDocument.Parse(preset.StandardOutput);
+            Assert.Equal("octocat", status.RootElement.GetProperty("account").GetString());
+            Assert.Equal("gh", status.RootElement.GetProperty("auth").GetString());
+            Assert.True(File.Exists(configPath));
+        }
+        finally
+        {
+            File.Delete(configPath);
+        }
+    }
+
     private static void AssertProtocolFrame(string? frame)
     {
         Assert.False(string.IsNullOrWhiteSpace(frame));
@@ -348,11 +462,13 @@ public sealed class ProcessBoundaryTests
     private static async Task<(int ExitCode, string StandardOutput, string StandardError)> RunDotnetAsync(
         string assembly,
         IReadOnlyList<string> arguments,
-        IReadOnlyDictionary<string, string?> environment)
+        IReadOnlyDictionary<string, string?> environment,
+        string? standardInput = null)
     {
         var startInfo = CreateDotnetStartInfo(assembly, arguments);
         startInfo.RedirectStandardOutput = true;
         startInfo.RedirectStandardError = true;
+        startInfo.RedirectStandardInput = standardInput is not null;
         foreach (var (key, value) in environment)
         {
             if (value is null)
@@ -367,6 +483,12 @@ public sealed class ProcessBoundaryTests
 
         using var process = Process.Start(startInfo)
             ?? throw new InvalidOperationException($"Unable to start '{assembly}'.");
+        if (standardInput is not null)
+        {
+            await process.StandardInput.WriteAsync(standardInput);
+            process.StandardInput.Close();
+        }
+
         var stdout = process.StandardOutput.ReadToEndAsync();
         var stderr = process.StandardError.ReadToEndAsync();
         await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(60));

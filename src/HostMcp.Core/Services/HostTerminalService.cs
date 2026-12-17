@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using HostMcp.Core.Models;
 using HostMcp.Core.Terminal;
@@ -36,7 +38,7 @@ public sealed class HostTerminalService : IHostTerminalService
     private static readonly Dictionary<string, string> DecisionActionDescriptions = new(StringComparer.Ordinal)
     {
         ["get_screen"] = "read the whole screen",
-        ["read_field"] = "read the current content of one input field",
+        ["read_field"] = "read the value of one input field (what it currently shows)",
         ["write_field"] = "type, enter or fill in a value in an input field (the normal way to type)",
         ["get_text"] = "read text at a screen position",
         ["set_text"] = "type at an exact row and column, only when no input field applies",
@@ -46,6 +48,22 @@ public sealed class HostTerminalService : IHostTerminalService
         ["search_text"] = "find where a text appears on screen",
         ["get_cursor"] = "read the cursor position",
         ["set_cursor"] = "move the cursor to a field or position",
+    };
+
+    private const string KeyboardTarget = "keyboard";
+    private const string KeyboardTargetLabel =
+        "the keyboard itself (for key presses such as Enter, PF keys or Clear that act on the whole screen, not one field)";
+
+    private const int MaxVerifyStateBytes = 8 * 1024;
+
+    private static readonly string[] RunStepActions = ["write_field", "read_field", "set_cursor", "send_keys"];
+
+    private static readonly Dictionary<string, string> RunStepActionDescriptions = new(StringComparer.Ordinal)
+    {
+        ["write_field"] = "type, enter or fill in a value in an input field (the normal way to type)",
+        ["read_field"] = "read the value of one input field (what it currently shows)",
+        ["set_cursor"] = "move the cursor to a field",
+        ["send_keys"] = "press keys such as Enter, PF keys or Clear",
     };
 
     private readonly TerminalSessionManager _manager;
@@ -389,24 +407,32 @@ public sealed class HostTerminalService : IHostTerminalService
         bool allowCloud = false,
         string[]? steps = null,
         CancellationToken cancellationToken = default,
-        bool autoLabels = false)
+        bool autoLabels = false,
+        string? model = null,
+        string? account = null,
+        string? escalate = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
 
-        LocalDecision.EnsureEnabled(allowCloud);
+        var total = Stopwatch.StartNew();
+        using var overrides = LocalDecision.Override(model, account, escalate);
+        LocalDecision.EnsureEnabled(allowCloud, prefetch: true);
         if (steps is not null)
         {
             ValidateDecisionPlanSteps(steps);
         }
 
+        var phase = Stopwatch.StartNew();
         var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
         var screen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
         var targets = CreateDecisionTargets(screen, targetLabelsJson, autoLabels);
+        var collectMs = phase.ElapsedMilliseconds;
 
+        phase.Restart();
         if (steps is not null)
         {
-            return await LocalDecision.ChoosePlanAsync(
+            var plan = await LocalDecision.ChoosePlanAsync(
                 goal,
                 "terminal field",
                 targets,
@@ -415,9 +441,10 @@ public sealed class HostTerminalService : IHostTerminalService
                 allowCloud,
                 actionDescriptions: DecisionActionDescriptions,
                 cancellationToken: cancellationToken).ConfigureAwait(false);
+            return HostChoosePlanResult.From(plan, DecisionTimings(collectMs, phase.ElapsedMilliseconds, total.ElapsedMilliseconds));
         }
 
-        return await LocalDecision.ChooseAsync(
+        var decision = await LocalDecision.ChooseAsync(
             goal,
             "terminal field",
             targets,
@@ -425,6 +452,92 @@ public sealed class HostTerminalService : IHostTerminalService
             allowCloud,
             actionDescriptions: DecisionActionDescriptions,
             cancellationToken: cancellationToken).ConfigureAwait(false);
+        return HostChooseResult.From(decision, DecisionTimings(collectMs, phase.ElapsedMilliseconds, total.ElapsedMilliseconds));
+    }
+
+    /// <inheritdoc />
+    public async Task<RunResult> HostRunStepsAsync(
+        string session,
+        string goal,
+        string steps,
+        bool allowCloud = false,
+        double threshold = 0.75,
+        bool autoLabels = false,
+        string? model = null,
+        string? account = null,
+        string? escalate = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(goal);
+
+        using var overrides = LocalDecision.Override(model, account, escalate);
+        LocalDecision.EnsureEnabled(allowCloud, prefetch: true);
+        var runSteps = ParseRunStepInputs(steps);
+
+        var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
+        ScreenModel? observed = null;
+
+        async Task<RunObservation> ObserveAsync(CancellationToken token)
+        {
+            observed = await terminal.GetScreenAsync(token).ConfigureAwait(false);
+            var targets = CreateDecisionTargets(observed, null, autoLabels);
+            if (targets.Count < 50)
+            {
+                targets.Add(KeyboardTarget, KeyboardTargetLabel);
+            }
+
+            return new RunObservation(targets, RunStepActions, ScreenSignature(observed));
+        }
+
+        Task<object?> ActAsync(RunStepInput step, string target, string action, CancellationToken token)
+            => ExecuteRunStepAsync(session, observed!, step, target, action, token);
+
+        return await LocalDecision.RunAsync(
+            goal,
+            "terminal field",
+            runSteps,
+            ObserveAsync,
+            ActAsync,
+            allowCloud,
+            threshold,
+            RunStepActionDescriptions,
+            cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <inheritdoc />
+    public async Task<HostVerifyResult> HostVerifyAsync(
+        string session,
+        string expectation,
+        bool allowCloud = false,
+        double threshold = 0.75,
+        string? model = null,
+        string? account = null,
+        string? escalate = null,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(session);
+        ArgumentException.ThrowIfNullOrWhiteSpace(expectation);
+
+        var total = Stopwatch.StartNew();
+        using var overrides = LocalDecision.Override(model, account, escalate);
+        LocalDecision.EnsureEnabled(allowCloud, prefetch: true);
+
+        var phase = Stopwatch.StartNew();
+        var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
+        var screen = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+        var observedState = CreateVerifyState(screen);
+        var collectMs = phase.ElapsedMilliseconds;
+
+        phase.Restart();
+        var result = await LocalDecision.VerifyAsync(
+            expectation,
+            "screen",
+            observedState,
+            allowCloud,
+            threshold,
+            cancellationToken).ConfigureAwait(false);
+        return HostVerifyResult.From(result, DecisionTimings(collectMs, phase.ElapsedMilliseconds, total.ElapsedMilliseconds));
     }
 
     /// <inheritdoc />
@@ -436,11 +549,15 @@ public sealed class HostTerminalService : IHostTerminalService
             string? targetLabelsJson = null,
             bool allowCloud = false,
             bool autoLabels = false,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? model = null,
+            string? account = null,
+            string? escalate = null)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(session);
         ArgumentException.ThrowIfNullOrWhiteSpace(goal);
-        LocalDecision.EnsureEnabled(allowCloud);
+        using var overrides = LocalDecision.Override(model, account, escalate);
+        LocalDecision.EnsureEnabled(allowCloud, prefetch: true);
 
         var parsedSteps = ParseRunSteps(steps);
         var valueSlots = ParseRunValues(values);
@@ -557,7 +674,7 @@ public sealed class HostTerminalService : IHostTerminalService
                         actionDescriptions: new Dictionary<string, string>(StringComparer.Ordinal)
                         {
                             ["write_field"] = "type the value stored in this step's local slot into a field",
-                            ["read_field"] = "read one field locally without returning its contents in the run result",
+                            ["read_field"] = "read the value of one input field (what it currently shows)",
                             ["set_cursor"] = "move the cursor to a field",
                         },
                         cancellationToken: cancellationToken).ConfigureAwait(false);
@@ -876,6 +993,346 @@ public sealed class HostTerminalService : IHostTerminalService
                 $"Use 1-{LocalDecision.MaxPlanSteps} plan steps of 1-200 characters.",
                 nameof(steps));
         }
+    }
+
+    private static Dictionary<string, long> DecisionTimings(long collectMs, long decideMs, long totalMs) =>
+        new(StringComparer.Ordinal)
+        {
+            ["collect"] = collectMs,
+            ["decide"] = decideMs,
+            ["total"] = totalMs,
+        };
+
+    /// <summary>Parses run steps: plain strings or objects with <c>text</c> and optional <c>args</c> (<c>text</c>, <c>keys</c>).</summary>
+    internal static List<RunStepInput> ParseRunStepInputs(string json)
+    {
+        const string Shape =
+            "'steps' must be a JSON array of 1-20 steps; each step is a string or {\"text\":\"...\",\"args\":{\"text\":\"...\",\"keys\":\"[enter]\"}}.";
+        if (string.IsNullOrWhiteSpace(json))
+        {
+            throw new ArgumentException(Shape, nameof(json));
+        }
+
+        JsonDocument document;
+        try
+        {
+            document = JsonDocument.Parse(json);
+        }
+        catch (JsonException ex)
+        {
+            throw new ArgumentException(Shape, nameof(json), ex);
+        }
+
+        using (document)
+        {
+            if (document.RootElement.ValueKind != JsonValueKind.Array)
+            {
+                throw new ArgumentException(Shape, nameof(json));
+            }
+
+            var steps = new List<RunStepInput>();
+            foreach (var item in document.RootElement.EnumerateArray())
+            {
+                var number = steps.Count + 1;
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    steps.Add(new RunStepInput(item.GetString()!));
+                    continue;
+                }
+
+                if (item.ValueKind != JsonValueKind.Object)
+                {
+                    throw new ArgumentException(Shape, nameof(json));
+                }
+
+                string? text = null;
+                JsonElement? args = null;
+                foreach (var property in item.EnumerateObject())
+                {
+                    if (string.Equals(property.Name, "text", StringComparison.OrdinalIgnoreCase) &&
+                        property.Value.ValueKind == JsonValueKind.String)
+                    {
+                        text = property.Value.GetString();
+                    }
+                    else if (string.Equals(property.Name, "args", StringComparison.OrdinalIgnoreCase))
+                    {
+                        ValidateRunStepArgs(property.Value, number);
+                        args = property.Value.Clone();
+                    }
+                    else
+                    {
+                        throw new ArgumentException(
+                            string.Create(CultureInfo.InvariantCulture, $"Step {number}: unsupported property '{property.Name}'; use 'text' and 'args'."),
+                            nameof(json));
+                    }
+                }
+
+                if (text is null)
+                {
+                    throw new ArgumentException(
+                        string.Create(CultureInfo.InvariantCulture, $"Step {number} needs a 'text' string."),
+                        nameof(json));
+                }
+
+                steps.Add(new RunStepInput(text, args));
+            }
+
+            if (steps.Count is < 1 or > LocalDecision.MaxRunSteps ||
+                steps.Any(step => string.IsNullOrWhiteSpace(step.Text) || step.Text.Length > 200))
+            {
+                throw new ArgumentException(
+                    $"Use 1-{LocalDecision.MaxRunSteps} run steps of 1-200 characters.",
+                    nameof(json));
+            }
+
+            return steps;
+        }
+    }
+
+    private static void ValidateRunStepArgs(JsonElement args, int number)
+    {
+        if (args.ValueKind != JsonValueKind.Object)
+        {
+            throw new ArgumentException(
+                string.Create(CultureInfo.InvariantCulture, $"Step {number}: 'args' must be an object with optional 'text' and 'keys' strings."),
+                nameof(args));
+        }
+
+        foreach (var property in args.EnumerateObject())
+        {
+            var isText = string.Equals(property.Name, "text", StringComparison.OrdinalIgnoreCase);
+            var isKeys = string.Equals(property.Name, "keys", StringComparison.OrdinalIgnoreCase);
+            if (!isText && !isKeys)
+            {
+                throw new ArgumentException(
+                    string.Create(CultureInfo.InvariantCulture, $"Step {number}: unsupported argument '{property.Name}'; use 'text' or 'keys'."),
+                    nameof(args));
+            }
+
+            if (property.Value.ValueKind != JsonValueKind.String)
+            {
+                throw new ArgumentException(
+                    string.Create(CultureInfo.InvariantCulture, $"Step {number}: argument '{property.Name}' must be a string."),
+                    nameof(args));
+            }
+
+            if (isKeys)
+            {
+                try
+                {
+                    _ = MnemonicParser.Parse(property.Value.GetString()!);
+                }
+                catch (FormatException ex)
+                {
+                    // The parser message echoes the input, which may contain typed values.
+                    throw new ArgumentException(
+                        string.Create(CultureInfo.InvariantCulture, $"Step {number}: 'keys' contains an unknown or unterminated [mnemonic]."),
+                        nameof(args),
+                        ex);
+                }
+            }
+        }
+    }
+
+    private static string? GetRunStepArg(RunStepInput step, string name)
+    {
+        if (step.Args is not { ValueKind: JsonValueKind.Object } args)
+        {
+            return null;
+        }
+
+        foreach (var property in args.EnumerateObject())
+        {
+            if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase) &&
+                property.Value.ValueKind == JsonValueKind.String)
+            {
+                return property.Value.GetString();
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<object?> ExecuteRunStepAsync(
+        string session,
+        ScreenModel observed,
+        RunStepInput step,
+        string target,
+        string action,
+        CancellationToken cancellationToken)
+    {
+        ScreenField? field = null;
+        if (!string.Equals(target, KeyboardTarget, StringComparison.Ordinal))
+        {
+            if (!int.TryParse(target, NumberStyles.None, CultureInfo.InvariantCulture, out var index) ||
+                observed.Fields.FirstOrDefault(f => f.Index == index && !f.IsHidden) is not { } chosen)
+            {
+                throw new StaleTargetException(string.Create(CultureInfo.InvariantCulture, $"Field {target} is not on the screen."));
+            }
+
+            var terminal = await _manager.GetOrConnectAsync(session, cancellationToken).ConfigureAwait(false);
+            var current = await terminal.GetScreenAsync(cancellationToken).ConfigureAwait(false);
+            if (!current.Fields.Any(f => f.Index == chosen.Index && f.Row == chosen.Row && f.Column == chosen.Column &&
+                f.Length == chosen.Length && !f.IsHidden))
+            {
+                throw new StaleTargetException(string.Create(CultureInfo.InvariantCulture, $"Field {target} is no longer on the screen."));
+            }
+
+            field = chosen;
+        }
+
+        if (action == "send_keys")
+        {
+            var keys = GetRunStepArg(step, "keys")
+                ?? throw new InvalidOperationException("send_keys needs args.keys for this step.");
+            if (field is not null)
+            {
+                _ = await SetCursorAsync(session, field.Row, field.Column, cancellationToken).ConfigureAwait(false);
+            }
+
+            var screen = await SendKeysAsync(session, keys, waitForReady: true, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return new HostRunStepActionResult(field?.Index, screen.CursorRow, screen.CursorColumn, screen.Oia.InputInhibited);
+        }
+
+        if (!RunStepActions.Contains(action, StringComparer.Ordinal))
+        {
+            throw new InvalidOperationException(string.Create(CultureInfo.InvariantCulture, $"Unsupported run action '{action}'."));
+        }
+
+        if (field is null)
+        {
+            throw new InvalidOperationException(string.Create(CultureInfo.InvariantCulture, $"{action} needs a field, not the keyboard."));
+        }
+
+        if (action == "write_field")
+        {
+            var text = GetRunStepArg(step, "text")
+                ?? throw new InvalidOperationException("write_field needs args.text for this step.");
+            _ = await WriteFieldAsync(session, text, field.Index, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return new HostRunStepActionResult(field.Index);
+        }
+
+        if (action == "read_field")
+        {
+            var read = await ReadFieldAsync(session, field.Index, cancellationToken: cancellationToken).ConfigureAwait(false);
+            return new HostRunStepActionResult(field.Index, Text: read.Field?.Text);
+        }
+
+        var cursor = await SetCursorAsync(session, field.Row, field.Column, cancellationToken).ConfigureAwait(false);
+        return new HostRunStepActionResult(field.Index, cursor.Row, cursor.Column);
+    }
+
+    internal static string ScreenSignature(ScreenModel screen)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        var state = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{screen.Rows}|{screen.Columns}|{screen.Cursor.Row}|{screen.Cursor.Column}|{screen.Buffer}");
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(state)));
+    }
+
+    /// <summary>Builds the compact screen summary sent to verify: fields, cursor and text with hidden fields blanked, at most 8 KB.</summary>
+    internal static string CreateVerifyState(ScreenModel screen)
+    {
+        ArgumentNullException.ThrowIfNull(screen);
+        var buffer = screen.Buffer.ToCharArray();
+        for (var i = 0; i < buffer.Length; i++)
+        {
+            if (char.IsControl(buffer[i]))
+            {
+                buffer[i] = ' ';
+            }
+        }
+
+        foreach (var hidden in screen.Fields.Where(f => f.IsHidden))
+        {
+            var start = ((hidden.Row - 1) * screen.Columns) + hidden.Column - 1;
+            for (var i = 0; i < hidden.Length && buffer.Length > 0; i++)
+            {
+                buffer[(start + i) % buffer.Length] = ' ';
+            }
+        }
+
+        var lines = new List<string>(screen.Rows);
+        for (var row = 0; row < screen.Rows && (row + 1) * screen.Columns <= buffer.Length; row++)
+        {
+            lines.Add(new string(buffer, row * screen.Columns, screen.Columns).TrimEnd());
+        }
+
+        while (lines.Count > 0 && lines[^1].Length == 0)
+        {
+            lines.RemoveAt(lines.Count - 1);
+        }
+
+        var text = string.Join('\n', lines);
+        var fields = screen.Fields.Where(f => !f.IsHidden).Take(50).ToList();
+        var truncated = false;
+        while (true)
+        {
+            var json = WriteVerifyState(screen, fields, text, truncated);
+            var overflow = Encoding.UTF8.GetByteCount(json) - MaxVerifyStateBytes;
+            if (overflow <= 0)
+            {
+                return json;
+            }
+
+            truncated = true;
+            if (text.Length > 0)
+            {
+                text = text[..Math.Max(0, text.Length - overflow - 32)];
+            }
+            else if (fields.Count > 0)
+            {
+                fields.RemoveRange(Math.Max(0, fields.Count - 5), Math.Min(5, fields.Count));
+            }
+            else
+            {
+                return json;
+            }
+        }
+    }
+
+    private static string WriteVerifyState(ScreenModel screen, IReadOnlyList<ScreenField> fields, string text, bool truncated)
+    {
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+        {
+            writer.WriteStartObject();
+            writer.WriteNumber("rows", screen.Rows);
+            writer.WriteNumber("columns", screen.Columns);
+            writer.WriteStartObject("cursor");
+            writer.WriteNumber("row", screen.Cursor.Row);
+            writer.WriteNumber("column", screen.Cursor.Column);
+            writer.WriteEndObject();
+            writer.WriteBoolean("keyboard_locked", screen.Oia.InputInhibited);
+            writer.WriteStartArray("fields");
+            foreach (var field in fields)
+            {
+                writer.WriteStartObject();
+                writer.WriteNumber("id", field.Index);
+                writer.WriteNumber("row", field.Row);
+                writer.WriteNumber("column", field.Column);
+                writer.WriteNumber("length", field.Length);
+                writer.WriteBoolean("input", !field.IsProtected);
+                if (!field.IsProtected && AutoLabel(screen, field) is { } label)
+                {
+                    writer.WriteString("label", label);
+                }
+
+                writer.WriteEndObject();
+            }
+
+            writer.WriteEndArray();
+            writer.WriteString("text", text);
+            if (truncated)
+            {
+                writer.WriteBoolean("truncated", true);
+            }
+
+            writer.WriteEndObject();
+        }
+
+        return Encoding.UTF8.GetString(stream.ToArray());
     }
 
     internal static Dictionary<string, string> CreateDecisionTargets(

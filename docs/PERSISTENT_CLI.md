@@ -25,9 +25,11 @@ with the original arguments and inherited stdin/stdout/stderr. Commands that nee
 invocations use the managed CLI. `--no-persistent` also bypasses the fast pipe.
 
 The fast client supports the common session, screen, field, text, cursor, wait, search and inline/file
-`batch` operations. `sessions`, `screen`, `send`, and `wait-text` use the fast path only with
-`--json` so their normal managed rendering is preserved; `choose`, `run`, and `transfer-file` stay
-managed.
+`batch` operations, plus the decision commands `choose` (with `--json`), `run-steps` and `verify`,
+whose JSON output matches the managed CLI. `sessions`, `screen`, `send`, and `wait-text` use the fast path only with
+`--json` so their normal managed rendering is preserved; `choose` without `--json`, `run`,
+`run-steps --steps-json -` and `transfer-file` stay managed. Like `hostmcp`, it accepts and
+ignores the global `-q`/`--quiet` flag.
 
 Install the local tools with `scripts\install-local.ps1 -Version <version>`; the script stops
 matching daemons, installs the managed tools, publishes `hostmcp-fast.exe`, places it beside
