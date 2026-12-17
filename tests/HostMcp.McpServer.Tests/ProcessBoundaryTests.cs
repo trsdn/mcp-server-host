@@ -579,11 +579,9 @@ public sealed class ProcessBoundaryTests
                 {
                     context = await _listener.GetContextAsync();
                 }
-                catch (HttpListenerException) when (!_listener.IsListening)
-                {
-                    return;
-                }
-                catch (ObjectDisposedException)
+                // Dispose can close the listener between the IsListening check and GetContextAsync; that throws
+                // InvalidOperationException, ArgumentException or ObjectDisposedException, not HttpListenerException.
+                catch (Exception ex) when (ex is ObjectDisposedException || !_listener.IsListening)
                 {
                     return;
                 }
