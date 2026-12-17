@@ -365,29 +365,39 @@ internal static class NativeCommandRouter
                     return false;
                 }
 
-                string? stepsFile = null;
-                if (options.TryGetValue("steps-json", out var stepsPath))
+                string? runSteps = null;
+                if (options.TryGetValue("allowed", out var allowed))
                 {
-                    stepsFile = stepsPath == "-" ? null : ReadInputFile(stepsPath);
-                    if (stepsFile is null)
+                    if (stepTexts.Count != 0 || options.ContainsKey("steps-json") || flags.Contains("auto-labels"))
                     {
                         return false;
                     }
                 }
+                else
+                {
+                    string? stepsFile = null;
+                    if (options.TryGetValue("steps-json", out var stepsPath))
+                    {
+                        stepsFile = stepsPath == "-" ? null : ReadInputFile(stepsPath);
+                        if (stepsFile is null)
+                        {
+                            return false;
+                        }
+                    }
 
-                if (stepTexts.Count == 0 && stepsFile is null)
-                {
-                    return false;
-                }
+                    if (stepTexts.Count == 0 && stepsFile is null)
+                    {
+                        return false;
+                    }
 
-                string runSteps;
-                try
-                {
-                    runSteps = JsonOutput.CombineSteps(stepTexts, stepsFile);
-                }
-                catch (ArgumentException)
-                {
-                    return false;
+                    try
+                    {
+                        runSteps = JsonOutput.CombineSteps(stepTexts, stepsFile);
+                    }
+                    catch (ArgumentException)
+                    {
+                        return false;
+                    }
                 }
 
                 method = "HostRunStepsAsync";
@@ -403,6 +413,11 @@ internal static class NativeCommandRouter
                     Value.String(options.GetValueOrDefault("account")),
                     Value.String(options.GetValueOrDefault("escalate")),
                 ];
+                if (allowed is not null)
+                {
+                    values = [.. values, Value.String(allowed)];
+                }
+
                 break;
             case "verify":
                 if (positional.Count != 1 ||
@@ -567,6 +582,7 @@ internal static class NativeCommandRouter
                 break;
             case "run-steps":
                 Add(optionAliases, "goal", "--goal");
+                Add(optionAliases, "allowed", "--allowed");
                 Add(optionAliases, "step", "--step");
                 Add(optionAliases, "steps-json", "--steps-json");
                 Add(optionAliases, "threshold", "--threshold");

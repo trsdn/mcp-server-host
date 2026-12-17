@@ -244,6 +244,7 @@ host screen. Use `host_run` when the plan and the screen sequence are known in a
 | `session` | string | — | Emulator short name. |
 | `goal` | string | — | Goal; do not include credentials or secrets. |
 | `steps` | string | — | JSON array of strings or `{"text":"describe the step","args":{"text":"value to type","keys":"[enter]"}}` objects. Only `text` is sent to the model; `args` stay local. |
+| `allowed` | string | — | Instead of `steps`: JSON array of 1-20 approved `{label,action,args}` operations on visible fields. Do not combine with `autoLabels`. |
 | `allowCloud` | bool | `false` | Explicit opt-in for a configured cloud endpoint. |
 | `threshold` | number | `0.75` | Confidence threshold 0.5-1 for the target and the action. |
 | `autoLabels` | bool | `false` | Derive prompt labels from protected/static screen text locally; those labels are sent to the model. |
@@ -260,7 +261,13 @@ with outcome `completed`, `abstained`, `stuck` (same target and action on an unc
 ```powershell
 hostmcp run-steps A --goal "sign on" --steps-json steps.json --allow-cloud
 # steps.json: [{"text":"user id field","args":{"text":"<local value>"}},{"text":"press enter to sign on","args":{"keys":"[enter]"}}]
+hostmcp run-steps A --goal "Read the heading" --allowed '[{"label":"Read heading","action":"read_field","args":{"fieldIndex":0}}]'
 ```
+
+In bounded mode (`--allowed`), the model may select a subset and order the approved operations.
+Only the goal, public labels and action names leave the process. `read_field` and `set_cursor`
+take a zero-based `fieldIndex`; `write_field` also requires a `text` string that fits an editable
+field. No key presses, hidden fields or automatic labels. Each entry can run at most once.
 
 Repeat `--step "<text>"` for steps without args; they run before the `--steps-json` steps. The CLI
 exits non-zero unless the outcome is `completed`; `--steps-json -` reads standard input.

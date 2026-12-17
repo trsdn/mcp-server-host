@@ -1351,6 +1351,11 @@ public sealed class RunStepsCommand : AsyncCommand<RunStepsCommand.Settings>
         [Description("File (or - for stdin) with a JSON array of steps: strings or {\"text\":\"...\",\"args\":{\"text\":\"value to type\",\"keys\":\"[[enter]]\"}}. Args stay local.")]
         public string? StepsJson { get; set; }
 
+        /// <summary>Gets or sets the caller-approved operations for a bounded run.</summary>
+        [CommandOption("--allowed <JSON>")]
+        [Description("Instead of steps: 1-20 approved {label,action,args} operations (read_field, set_cursor, write_field). Only labels, actions and goal go to the model.")]
+        public string? Allowed { get; set; }
+
         /// <summary>Gets or sets a value indicating whether to permit a configured cloud decision endpoint.</summary>
         [CommandOption("--allow-cloud")]
         [Description("Explicitly permit a configured cloud decision endpoint. Default false.")]
@@ -1371,6 +1376,8 @@ public sealed class RunStepsCommand : AsyncCommand<RunStepsCommand.Settings>
     public override async Task<int> ExecuteAsync(CommandContext context, Settings settings, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(settings);
+        if (settings.Allowed is not null && (settings.Steps is { Length: > 0 } || settings.StepsJson is not null || settings.AutoLabels))
+            throw new ArgumentException("Use --allowed instead of --step, --steps-json and --auto-labels.");
         var stepsJson = settings.StepsJson switch
         {
             null => null,
@@ -1378,12 +1385,12 @@ public sealed class RunStepsCommand : AsyncCommand<RunStepsCommand.Settings>
             var path => await File.ReadAllTextAsync(Path.GetFullPath(path), cancellationToken).ConfigureAwait(false),
         };
         var stepTexts = settings.Steps ?? [];
-        if (stepTexts.Length == 0 && stepsJson is null)
+        if (stepTexts.Length == 0 && stepsJson is null && settings.Allowed is null)
         {
             throw new ArgumentException("Pass at least one --step or --steps-json.");
         }
 
-        var steps = JsonOutput.CombineSteps(stepTexts, stepsJson);
+        var steps = settings.Allowed is null ? JsonOutput.CombineSteps(stepTexts, stepsJson) : null;
         var (service, manager) = CommandSupport.Create(settings);
         using (manager)
         {
@@ -1397,6 +1404,7 @@ public sealed class RunStepsCommand : AsyncCommand<RunStepsCommand.Settings>
                 settings.Model,
                 settings.Account,
                 settings.Escalate,
+                settings.Allowed,
                 cancellationToken).ConfigureAwait(false);
 
             CommandSupport.WriteDecisionJson(result);

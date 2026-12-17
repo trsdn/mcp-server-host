@@ -266,6 +266,9 @@ again after every step), then executes it with `write_field`, `read_field`, `set
 (`{"text":"user id field","args":{"text":"..."}}`, `{"text":"sign on","args":{"keys":"[enter]"}}`)
 and are never sent to the model. Outcomes: `completed`, `abstained`, `stuck`, `stale` or `failed`;
 the CLI exits non-zero unless the run completed.
+Alternatively pass `--allowed` (MCP: `allowed`) instead of steps to let the model order only approved
+`read_field`, `write_field` and `set_cursor` operations. Their field indices and values stay local.
+See [bounded field runs](docs/TOOLS.md#host_run_steps--decide-each-step-on-the-current-screen).
 
 `hostmcp verify <SESSION> --expect "the main menu is shown"` / MCP `host_verify` returns
 `verified`, `not-verified` or `uncertain` (exit code 0 for every outcome). Unlike `choose`, verify
