@@ -21,10 +21,10 @@ hostmcp daemon --stop --provider pcomm
 user/session/provider/timing/dimension pipe identity and JSON-line request protocol as the managed
 CLI. It first tries the existing daemon; a pipe connection failure launches the managed `hostmcp`
 with the original arguments and inherited stdin/stdout/stderr. Commands that need local behavior
-(for example `providers`, `daemon`, and `decision`), unsupported options, and stdin-driven `batch`
-invocations use the managed CLI. `--no-persistent` also bypasses the fast pipe.
+(for example `providers`, `daemon`, and `decision`) and unsupported options use the managed CLI.
+`--no-persistent` also bypasses the fast pipe.
 
-The fast client supports the common session, screen, field, text, cursor, wait, search and inline/file
+The fast client supports the common session, screen, field, text, cursor, wait, search and
 `batch` operations, plus the decision commands `choose` (with `--json`), `run-steps` and `verify`,
 whose JSON output matches the managed CLI. `sessions`, `screen`, `send`, and `wait-text` use the fast path only with
 `--json` so their normal managed rendering is preserved; `choose` without `--json`, `run`,
@@ -44,8 +44,26 @@ hostmcp-fast get-text A --row 8 --column 20 --length 8 --provider pcomm --json
 hostmcp daemon --stop --provider pcomm
 ```
 
-Batch calls with inline JSON or `--input <file>` can use the pipe; when `batch` reads stdin, the
-wrapper falls back without consuming stdin, so the managed CLI receives it unchanged.
+### Batch input and results
+
+Both clients accept inline JSON, `--input <file>` or a JSON array on stdin. Omit the input option
+to read stdin, or specify `-i -` or `--input -`. For example, with a running fake-provider daemon:
+
+```powershell
+'[{"tool":"get_cursor","session":"A"}]' | hostmcp-fast batch --provider fake --input -
+```
+
+The fast client connects **before** reading stdin. If the connection fails, the managed CLI
+receives the original input. Once connected, the client reads to EOF and sends one `BatchAsync`
+request without retry. Supply the input promptly: the daemon allows five seconds to receive
+the request and limits the encoded request line to 1,048,576 characters.
+
+The complete batch result goes to stdout as JSON, even without `--json` and even if a step
+fails. The exit code is `0` on success or `1` when any step fails. `--continue-on-error`
+executes the remaining steps without turning failure into success. Empty or malformed input
+produces an `Error:` diagnostic on stdout and exit code `-1` instead of a batch result.
+
+## Daemon lifecycle
 
 The CLI starts one hidden daemon per Windows user and provider on first use. Commands send the
 same `IHostTerminalService` operations used by the regular CLI through a current-user-only named
@@ -73,6 +91,34 @@ survive logoff or reboot, and does not provide cross-user sharing. `HOSTMCP_PROV
 used to exercise persistent state without connecting to an emulator.
 
 ## Performance notes
+
+### Five-step stdin batch
+
+On Windows x64, both Release executables ran `batch --input - --provider fake --persistent --json`
+against the same warm, isolated fake-provider daemon. Each fresh process received `set_text`,
+`get_text`, `set_cursor`, `get_cursor` and `search_text` on stdin. After one excluded warm-up
+pair, 24 pairs alternated which client ran first. Timings include process startup, stdin,
+the pipe round trip, and process exit. The p95 is the nearest-rank value (23rd of 24).
+
+| Client | Median | p95 |
+| --- | ---: | ---: |
+| `hostmcp.exe` (managed) | 572.4 ms | 609.4 ms |
+| `hostmcp-fast.exe` (NativeAOT) | 222.9 ms | 246.9 ms |
+
+All 24 measured pairs had identical JSON stdout, empty stderr and exit code `0`. The native
+median was about 2.6× faster in this local sample; this does not measure a live emulator.
+To reproduce from a checkout with restored dependencies, use PowerShell 7:
+
+```powershell
+dotnet publish src\HostMcp.CLI\HostMcp.CLI.csproj -c Release --no-restore
+dotnet publish src\HostMcp.CLI.Native\HostMcp.CLI.Native.csproj -c Release -r win-x64 --no-restore
+pwsh -NoProfile -File .\scripts\measure-stdin-batch.ps1
+```
+
+The script uses a fresh `HOSTMCP_SESSION_MANAGER_INSTANCE`, makes managed fallback fail
+instead of counting it as a native sample, and stops only its own daemon.
+
+### Earlier single-command measurements
 
 The daemon is intended to amortize **real emulator session attachment**, not to make a no-op fake
 provider faster. A local Windows measurement used the Debug .NET 9 CLI, ten fresh CLI processes

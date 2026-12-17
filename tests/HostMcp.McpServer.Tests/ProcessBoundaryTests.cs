@@ -120,6 +120,106 @@ public sealed class ProcessBoundaryTests
         }
     }
 
+    [Fact]
+    public async Task NativeBatch_StdinMatchesManagedOutputAndExitCode()
+    {
+        const string Failure = """
+            [
+              {"tool":"get_cursor","session":"A"},
+              {"tool":"unknown","session":"A"},
+              {"tool":"get_cursor","session":"A"}
+            ]
+            """;
+        var cliAssembly = typeof(HostMcp.CLI.Program).Assembly.Location;
+        var instance = Guid.NewGuid().ToString("N");
+        var environment = new Dictionary<string, string?>
+        {
+            ["HOSTMCP_PROVIDER"] = "fake",
+            ["HOSTMCP_SESSION_MANAGER_INSTANCE"] = instance,
+        };
+        var previous = Environment.GetEnvironmentVariable("HOSTMCP_SESSION_MANAGER_INSTANCE");
+        Environment.SetEnvironmentVariable("HOSTMCP_SESSION_MANAGER_INSTANCE", instance);
+        try
+        {
+            await CheckAsync("""[{"tool":"get_cursor","session":"A"}]""", [], 0, 1);
+            await CheckAsync(Failure, ["-i", "-"], 1, 2);
+            await CheckAsync(Failure, ["--input", "-", "--continue-on-error", "--json"], 1, 3);
+            await CheckAsync("", ["--input", "-"], -1, null);
+            await CheckAsync("not json", [], -1, null);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOSTMCP_SESSION_MANAGER_INSTANCE", previous);
+            _ = await RunDotnetAsync(cliAssembly, ["daemon", "--stop", "--provider", "fake"], environment);
+        }
+
+        async Task CheckAsync(string steps, string[] options, int expectedExit, int? expectedSteps)
+        {
+            string[] args = ["batch", "--provider", "fake", "--persistent", .. options];
+            var managed = await RunDotnetAsync(cliAssembly, args, environment, steps);
+            Assert.Equal(expectedExit, managed.ExitCode);
+            Assert.Empty(managed.StandardError);
+            if (expectedSteps.HasValue)
+            {
+                using var json = JsonDocument.Parse(managed.StandardOutput);
+                Assert.Equal(expectedSteps.Value, json.RootElement.GetProperty("steps_executed").GetInt32());
+                Assert.Equal(expectedExit == 0, json.RootElement.GetProperty("success").GetBoolean());
+            }
+            else
+            {
+                Assert.StartsWith("Error: ", managed.StandardOutput, StringComparison.Ordinal);
+            }
+
+            using var input = new StringReader(steps);
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            var exit = await HostMcp.CLI.Native.Program.TryForwardAsync(args, input, output, error);
+            Assert.Equal(managed.ExitCode, exit);
+            Assert.Equal(managed.StandardOutput, output.ToString());
+            Assert.Equal(managed.StandardError, error.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task NativeBatch_FallsBackWithUntouchedStdinOnlyBeforeDispatch()
+    {
+        const string Steps = """[{"tool":"get_cursor","session":"A"}]""";
+        string[] args = ["batch", "-i", "-", "--provider", "fake"];
+        var instance = Guid.NewGuid().ToString("N");
+        var previous = Environment.GetEnvironmentVariable("HOSTMCP_SESSION_MANAGER_INSTANCE");
+        Environment.SetEnvironmentVariable("HOSTMCP_SESSION_MANAGER_INSTANCE", instance);
+        try
+        {
+            using var input = new StringReader(Steps);
+            using var output = new StringWriter();
+            using var error = new StringWriter();
+            Assert.Null(await HostMcp.CLI.Native.Program.TryForwardAsync(args, input, output, error));
+            Assert.Equal(Steps, await input.ReadToEndAsync());
+
+            var options = HostMcp.ComInterop.HostTerminalFactory.CreateOptions();
+            options.Provider = "fake";
+            var pipeName = HostMcp.CLI.PersistentSessionManager.GetPipeName(options, instance);
+            await using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1,
+                PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+            using var retryInput = new StringReader(Steps);
+            var sent = HostMcp.CLI.Native.Program.TryForwardAsync(args, retryInput, output, error);
+            await server.WaitForConnectionAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            using var reader = new StreamReader(server, Encoding.UTF8, leaveOpen: true);
+            var line = await reader.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            using var request = JsonDocument.Parse(line!);
+            Assert.Equal("BatchAsync", request.RootElement.GetProperty("method").GetString());
+            Assert.Equal(Steps, request.RootElement.GetProperty("arguments")[0].GetString());
+            server.Disconnect();
+            Assert.Equal(1, await sent.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Empty(output.ToString());
+            Assert.NotEmpty(error.ToString());
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HOSTMCP_SESSION_MANAGER_INSTANCE", previous);
+        }
+    }
+
     [Theory]
     [InlineData("send")]
     [InlineData("run")]

@@ -4,6 +4,7 @@ using System.Reflection;
 using System.Text.Json;
 using HostMcp.ComInterop;
 using HostMcp.Core.Services;
+using HostMcp.Core.Terminal;
 using LocalDecisions;
 using Spectre.Console;
 using Spectre.Console.Cli;
@@ -84,7 +85,7 @@ public static class Program
     }
 
     /// <summary>
-    /// Joins <c>--steps-json -</c> into <c>--steps-json=-</c> before <c>--</c>, because Spectre.Console.Cli parses a
+    /// Attaches stdin values to their options before <c>--</c>, because Spectre.Console.Cli parses a
     /// bare <c>-</c> as an option without a name.
     /// </summary>
     /// <param name="args">Command line arguments.</param>
@@ -93,6 +94,7 @@ public static class Program
     {
         ArgumentNullException.ThrowIfNull(args);
         var result = new List<string>(args.Length);
+        var batch = args.Length > 0 && args[0].Equals("batch", StringComparison.OrdinalIgnoreCase);
         for (var i = 0; i < args.Length; i++)
         {
             if (args[i] == "--")
@@ -101,11 +103,11 @@ public static class Program
                 break;
             }
 
-            if (string.Equals(args[i], "--steps-json", StringComparison.OrdinalIgnoreCase)
-                && i + 1 < args.Length
-                && args[i + 1] == "-")
+            var stepsJson = args[i].Equals("--steps-json", StringComparison.OrdinalIgnoreCase);
+            var batchInput = batch && (args[i] == "-i" || args[i].Equals("--input", StringComparison.OrdinalIgnoreCase));
+            if ((stepsJson || batchInput) && i + 1 < args.Length && args[i + 1] == "-")
             {
-                result.Add("--steps-json=-");
+                result.Add(stepsJson ? "--steps-json=-" : "--input=-");
                 i++;
                 continue;
             }
@@ -1049,7 +1051,7 @@ public sealed class BatchCommand : AsyncCommand<BatchCommand.Settings>
 
         /// <summary>Gets or sets the JSON input file.</summary>
         [CommandOption("-i|--input <FILE>")]
-        [Description("Path to a JSON file containing the step array.")]
+        [Description("Path to a JSON file containing the step array, or - for stdin.")]
         public string? InputFile { get; set; }
 
         /// <summary>Gets or sets a value indicating whether execution continues after errors.</summary>
@@ -1068,7 +1070,7 @@ public sealed class BatchCommand : AsyncCommand<BatchCommand.Settings>
         {
             steps = settings.StepsJson;
         }
-        else if (!string.IsNullOrWhiteSpace(settings.InputFile))
+        else if (!string.IsNullOrWhiteSpace(settings.InputFile) && settings.InputFile != "-")
         {
             steps = await File.ReadAllTextAsync(Path.GetFullPath(settings.InputFile), cancellationToken).ConfigureAwait(false);
         }
@@ -1080,9 +1082,17 @@ public sealed class BatchCommand : AsyncCommand<BatchCommand.Settings>
         var (service, manager) = CommandSupport.Create(settings);
         using (manager)
         {
-            var result = await service
-                .BatchAsync(steps, stopOnError: !settings.ContinueOnError, cancellationToken)
-                .ConfigureAwait(false);
+            BatchResult result;
+            try
+            {
+                result = await service
+                    .BatchAsync(steps, stopOnError: !settings.ContinueOnError, cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            catch (Exception ex) when (ex is ArgumentException or TerminalException)
+            {
+                return JsonOutput.WriteBatchError(Console.Out, ex.Message);
+            }
 
             CommandSupport.WriteJson(result);
             return result.Success ? 0 : 1;
